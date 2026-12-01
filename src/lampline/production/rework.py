@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-import sqlite3
 from typing import Optional
 from uuid import uuid4
 
 from lampline.core.models import ComponentType
 from lampline.production.quality import InspectionOutcome, QualityInspection
 from lampline.storage.database import Database
+from lampline.storage.sqlite_driver import sqlite3
 
 
 class ReworkStatus(str, Enum):

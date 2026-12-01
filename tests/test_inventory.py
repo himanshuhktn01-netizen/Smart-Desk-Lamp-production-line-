@@ -204,6 +204,20 @@ def test_inventory_materials_and_schema_migration_persist(tmp_path):
                 connection.execute(f"ALTER TABLE fault_records DROP COLUMN {column}")
             connection.execute("PRAGMA user_version = 3")
             for table in (
+                "engine_control_endpoint",
+                "engine_release_requests",
+                "mes_next_order_workflows",
+                "mes_customer_order_status_history",
+                "mes_processed_factory_events",
+                "mes_product_genealogy",
+                "mes_work_order_status_history",
+                "mes_work_order_tracking",
+                "mes_engine_order_links",
+                "mes_production_queue",
+                "mes_work_orders",
+                "mes_customer_order_lines",
+                "mes_customer_orders",
+                "mes_customers",
                 "machine_interruption_records",
                 "machine_runtime_jobs",
                 "production_orders",

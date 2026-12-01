@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -65,6 +64,7 @@ from lampline.production.stations import (
     ProductionConfiguration,
 )
 from lampline.storage.database import Database
+from lampline.storage.sqlite_driver import sqlite3
 
 
 class EngineStatus(str, Enum):
@@ -451,6 +451,7 @@ class ProductionEngine:
         quantity: int = 1,
         *,
         shipping_information: Mapping[str, object],
+        request_key: Optional[str] = None,
     ) -> tuple[str, ...]:
         """Create explicit unit orders; no products are generated without demand."""
 
@@ -464,6 +465,10 @@ class ProductionEngine:
             raise ValueError("production quantity must be a positive integer")
         if not isinstance(shipping_information, Mapping) or not shipping_information:
             raise ValueError("shipping information must be a non-empty mapping")
+        if request_key is not None and (
+            not isinstance(request_key, str) or not request_key.strip()
+        ):
+            raise ValueError("request_key must be a non-empty string when provided")
         try:
             shipping_json = json.dumps(
                 dict(shipping_information), separators=(",", ":"), allow_nan=False
@@ -475,13 +480,36 @@ class ProductionEngine:
         order_ids = tuple(str(uuid4()) for _ in range(quantity))
         queued_jobs: list[RuntimeJob] = []
         with self.database.transaction() as connection:
+            if request_key is not None:
+                existing = connection.execute(
+                    """
+                    SELECT order_id, variant, shipping_information_json
+                    FROM production_orders WHERE request_key = ?
+                    ORDER BY rowid
+                    """,
+                    (request_key,),
+                ).fetchall()
+                if existing:
+                    if (
+                        len(existing) != quantity
+                        or any(row["variant"] != lamp_variant.value for row in existing)
+                        or any(
+                            json.loads(row["shipping_information_json"])
+                            != dict(shipping_information)
+                            for row in existing
+                        )
+                    ):
+                        raise ValueError(
+                            "request_key was already used for a different production request"
+                        )
+                    return tuple(row["order_id"] for row in existing)
             for order_id in order_ids:
                 connection.execute(
                     """
                     INSERT INTO production_orders
                         (order_id, variant, status, requested_at, updated_at,
-                         shipping_information_json)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                         shipping_information_json, request_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -490,6 +518,7 @@ class ProductionEngine:
                         now.isoformat(),
                         now.isoformat(),
                         shipping_json,
+                        request_key,
                     ),
                 )
                 for route in self.configuration.component_routes:
@@ -1103,6 +1132,14 @@ class ProductionEngine:
             row["lamp_id"],
         )
         self._set_order_status(order_id, ProductionOrderStatus.TESTING)
+        self._record_event(
+            "production.final_rework_completed",
+            {
+                "order_id": order_id,
+                "lamp_id": row["lamp_id"],
+                "job_id": job_id,
+            },
+        )
         if self._status is EngineStatus.RUNNING:
             self._schedule_work(set())
         return job_id

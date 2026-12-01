@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (  
     QFrame,
@@ -62,6 +62,8 @@ class MainWindow(QMainWindow):
         self._admin_authorized = admin_authorized
         self._actor_id = actor_id
         self._shutdown_requested = False
+        self._close_after_graceful_stop = False
+        self._allow_close_after_shutdown = False
         self._last_snapshot: dict[str, object] | None = None
         self._fault_dialog: FaultDashboardDialog | None = None
         self._nav_buttons: list[QPushButton] = []
@@ -189,6 +191,7 @@ class MainWindow(QMainWindow):
         self.worker.error_occurred.connect(self._show_error)
         self.worker.operation_completed.connect(self._on_operation_completed)
         self.worker_thread.finished.connect(self.worker.deleteLater)
+        self.worker_thread.finished.connect(self._on_worker_thread_finished)
         self.worker_thread.start()
         self.navigate_to(0)
         apply_industrial_theme(self)
@@ -241,17 +244,20 @@ class MainWindow(QMainWindow):
         if not isinstance(snapshot, dict):
             return
         self._last_snapshot = snapshot
-        self.engine_status_label.setText(str(snapshot.get("engine_status", "Unknown")))
+        engine_status = str(snapshot.get("engine_status", "Unknown"))
+        self.engine_status_label.setText(engine_status)
         for page in self._pages:
             updater = getattr(page, "update_snapshot", None)
             if callable(updater):
                 updater(snapshot)
-        self._update_control_availability(str(snapshot.get("engine_status", "")))
+        self._update_control_availability(engine_status)
         if self._fault_dialog is not None:
             self._fault_dialog.update_faults(
                 snapshot.get("faults", ()),
                 snapshot.get("fault_history", ()),
             )
+        if self._close_after_graceful_stop and engine_status == "STOPPED":
+            self._begin_worker_shutdown()
 
     def _update_control_availability(self, status: str) -> None:
         self.speed_spin.blockSignals(True)
@@ -269,6 +275,10 @@ class MainWindow(QMainWindow):
         self.resume_button.setEnabled(status == "HELD")
 
     def _show_error(self, message: str) -> None:
+        if self._close_after_graceful_stop and message.startswith("Stop failed:"):
+            self._close_after_graceful_stop = False
+        if self._shutdown_requested and message.startswith("Safe shutdown refused:"):
+            self._shutdown_requested = False
         self.error_banner.setText(message)
         self.error_banner.show()
         self.statusBar().showMessage(message)
@@ -307,18 +317,67 @@ class MainWindow(QMainWindow):
             self._fault_dialog.deleteLater()
             self._fault_dialog = None
 
+    @Slot()
     def shutdown(self) -> None:
-        """Close the worker-owned database without issuing a production stop."""
+        """Request safe worker shutdown without blocking the GUI thread."""
 
+        if self._shutdown_requested:
+            return
+        status = (
+            "STOPPED"
+            if self._last_snapshot is None
+            else str(self._last_snapshot.get("engine_status", "Unknown"))
+        )
+        if status == "STOPPED":
+            self._begin_worker_shutdown()
+
+    def _begin_worker_shutdown(self) -> None:
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
         if self.worker_thread.isRunning():
             self.shutdown_requested.emit()
-            self.worker_thread.wait()
+        else:
+            self._allow_close_after_shutdown = True
+            self.close()
+
+    @Slot()
+    def _on_worker_thread_finished(self) -> None:
+        self._allow_close_after_shutdown = True
+        self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Wait for the worker to close its database before the window exits."""
+        """Gracefully stop active production before asynchronously closing services."""
 
-        self.shutdown()
-        event.accept()
+        if self._allow_close_after_shutdown:
+            event.accept()
+            return
+        if self._shutdown_requested or self._close_after_graceful_stop:
+            event.ignore()
+            return
+
+        status = (
+            "Unknown"
+            if self._last_snapshot is None
+            else str(self._last_snapshot.get("engine_status", "Unknown"))
+        )
+        if status in {"RUNNING", "STOPPING", "HELD"}:
+            answer = QMessageBox.question(
+                self,
+                "Gracefully stop production?",
+                "Production is "
+                f"{status}. Stop after current operations finish before closing? "
+                "Choose Cancel to keep the operator HMI open.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._close_after_graceful_stop = True
+            self.action_requested.emit("stop", ())
+            event.ignore()
+            return
+
+        self._begin_worker_shutdown()
+        event.ignore()

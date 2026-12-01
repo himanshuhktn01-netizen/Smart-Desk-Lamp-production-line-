@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Mapping, Optional, Protocol
@@ -12,6 +11,7 @@ from uuid import uuid4
 
 from lampline.core.models import Fault, FaultSeverity
 from lampline.storage.database import Database
+from lampline.storage.sqlite_driver import sqlite3
 
 
 AuthorizationCheck = Callable[[str, str], bool]

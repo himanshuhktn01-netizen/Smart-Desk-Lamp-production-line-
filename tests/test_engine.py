@@ -441,6 +441,38 @@ def test_graceful_stop_finishes_current_operation_and_force_stop_records_work(da
     assert engine.get_order(order_id) is not None
 
 
+def test_unexpected_database_close_recovers_running_jobs_as_interrupted(tmp_path):
+    path = tmp_path / "unclean-shutdown.db"
+    database = Database(path)
+    engine = engine_for(database)
+    engine.set_simulation_speed(1)
+    (order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"source": "unclean-shutdown-test"},
+    )
+    engine.start()
+    assert engine.status is EngineStatus.RUNNING
+    assert sum(
+        job.status is RuntimeJobStatus.RUNNING
+        for machine_id in ("M01", "M02", "M03", "M04")
+        for job in engine.machine_jobs(machine_id)
+    ) == 4
+
+    database.close()
+
+    with Database(path) as reopened:
+        recovered = engine_for(reopened)
+        assert recovered.status is EngineStatus.STOPPED
+        assert recovered.get_order(order_id) is not None
+        interruptions = recovered.interruptions(unresolved_only=True)
+        assert len(interruptions) == 4
+        assert all(
+            job.status is RuntimeJobStatus.INTERRUPTED
+            for machine_id in ("M01", "M02", "M03", "M04")
+            for job in recovered.machine_jobs(machine_id)
+        )
+
+
 def test_individual_pause_finishes_operation_and_runtime_persists_on_reopen(tmp_path):
     path = tmp_path / "machine-persistence.db"
     with Database(path) as database:

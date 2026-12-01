@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from numbers import Real
@@ -16,6 +15,7 @@ from lampline.production.stations import (
     ProductionConfiguration,
 )
 from lampline.storage.database import Database
+from lampline.storage.sqlite_driver import sqlite3
 
 
 DEFAULT_BIN_CAPACITY = 10

@@ -10,6 +10,7 @@ from typing import Callable
 from PySide6.QtCore import QElapsedTimer, QObject, QThread, QTimer, Signal, Slot
 
 from lampline.core.engine import EngineStatus, ProductionEngine
+from lampline.core.engine_ipc import EngineControlServer, EngineInstanceLock
 from lampline.production.fault_manager import AuthorizationCheck, FaultManager
 from lampline.storage.database import DEFAULT_DATABASE_PATH, Database
 
@@ -21,6 +22,8 @@ class RuntimeServices:
     database: Database
     engine: ProductionEngine
     fault_manager: FaultManager
+    engine_control_server: EngineControlServer | None = None
+    engine_lock: EngineInstanceLock | None = None
 
 
 RuntimeFactory = Callable[[], RuntimeServices]
@@ -33,14 +36,34 @@ def create_runtime_services(
 ) -> RuntimeServices:
     """Construct persistent services; call this only from the worker thread."""
 
-    database = Database(database_path)
+    engine_lock = EngineInstanceLock(database_path)
+    engine_lock.acquire()
+    database: Database | None = None
+    engine_control_server: EngineControlServer | None = None
     try:
+        database = Database(database_path)
         engine = ProductionEngine(database, fault_authorize=fault_authorize)
         fault_manager = engine.fault_manager
+        engine_control_server = EngineControlServer(database, engine)
+        engine_control_server.listen()
     except Exception:
-        database.close()
+        try:
+            if engine_control_server is not None:
+                engine_control_server.close()
+        finally:
+            try:
+                if database is not None:
+                    database.close()
+            finally:
+                engine_lock.release()
         raise
-    return RuntimeServices(database, engine, fault_manager)
+    return RuntimeServices(
+        database,
+        engine,
+        fault_manager,
+        engine_control_server,
+        engine_lock,
+    )
 
 
 class HMIWorker(QObject):
@@ -138,19 +161,38 @@ class HMIWorker(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        """Stop the worker timer and close its database without stopping production."""
+        """Close worker-owned services only after production has stopped."""
 
         if self._closed:
             self.closed.emit()
             return
+        services = self._services
+        if (
+            services is not None
+            and services.engine.status is not EngineStatus.STOPPED
+        ):
+            self.error_occurred.emit(
+                "Safe shutdown refused: production must reach STOPPED first."
+            )
+            return
         self._closed = True
         if self._timer is not None:
             self._timer.stop()
-        if self._services is not None:
+        if services is not None:
             try:
-                self._services.database.close()
+                if services.engine_control_server is not None:
+                    services.engine_control_server.close()
+            except Exception as error:
+                self.error_occurred.emit(
+                    f"Production-engine IPC close failed: {error}"
+                )
+            try:
+                services.database.close()
             except Exception as error:
                 self.error_occurred.emit(f"Database close failed: {error}")
+            finally:
+                if services.engine_lock is not None:
+                    services.engine_lock.release()
         self.closed.emit()
         thread = self.thread()
         if isinstance(thread, QThread):

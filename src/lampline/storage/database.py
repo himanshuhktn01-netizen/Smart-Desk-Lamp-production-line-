@@ -7,7 +7,6 @@ SQLite connections opened in URI read-only mode.
 from __future__ import annotations
 
 import json
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,9 +23,10 @@ from lampline.core.models import (
     ProductionItem,
     LampVariant,
 )
+from lampline.storage.sqlite_driver import sqlite3
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 12
 DEFAULT_DATABASE_PATH = Path("data") / "lampline.db"
 BUSY_TIMEOUT_SECONDS = 5.0
 
@@ -464,6 +464,342 @@ _MIGRATION_5 = (
     """,
 )
 
+_MIGRATION_6 = (
+    """
+    CREATE TABLE IF NOT EXISTS mes_customers (
+        customer_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        contact_information TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_customer_orders (
+        customer_order_id TEXT PRIMARY KEY,
+        customer_id TEXT NOT NULL REFERENCES mes_customers(customer_id),
+        created_at TEXT NOT NULL,
+        requested_delivery_at TEXT NOT NULL,
+        priority TEXT NOT NULL CHECK (
+            priority IN ('LOW', 'NORMAL', 'HIGH', 'URGENT')
+        ),
+        status TEXT NOT NULL CHECK (
+            status IN ('DRAFT', 'CONFIRMED', 'COMPLETED', 'CANCELLED')
+        ),
+        is_sample INTEGER NOT NULL DEFAULT 0 CHECK (is_sample IN (0, 1)),
+        notes TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_customer_order_lines (
+        customer_order_id TEXT NOT NULL
+            REFERENCES mes_customer_orders(customer_order_id) ON DELETE CASCADE,
+        line_number INTEGER NOT NULL CHECK (line_number > 0),
+        variant TEXT NOT NULL CHECK (variant IN ('Basic', 'Smart', 'Premium')),
+        ordered_quantity INTEGER NOT NULL CHECK (ordered_quantity > 0),
+        PRIMARY KEY (customer_order_id, line_number),
+        UNIQUE (customer_order_id, variant)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_work_orders (
+        work_order_id TEXT PRIMARY KEY,
+        customer_order_id TEXT NOT NULL
+            REFERENCES mes_customer_orders(customer_order_id),
+        variant TEXT NOT NULL CHECK (variant IN ('Basic', 'Smart', 'Premium')),
+        ordered_quantity INTEGER NOT NULL CHECK (ordered_quantity > 0),
+        planned_quantity INTEGER NOT NULL CHECK (planned_quantity >= 0),
+        actual_completed_quantity INTEGER NOT NULL DEFAULT 0
+            CHECK (actual_completed_quantity >= 0),
+        created_at TEXT NOT NULL,
+        start_at TEXT,
+        completion_at TEXT,
+        status TEXT NOT NULL CHECK (
+            status IN (
+                'DRAFT', 'QUEUED', 'IN_PROGRESS',
+                'COMPLETED', 'ON_HOLD', 'CANCELLED'
+            )
+        ),
+        engine_order_ids_json TEXT NOT NULL DEFAULT '[]'
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mes_work_order_line
+    ON mes_work_orders(customer_order_id, variant)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_production_queue (
+        work_order_id TEXT PRIMARY KEY
+            REFERENCES mes_work_orders(work_order_id) ON DELETE CASCADE,
+        queue_position INTEGER NOT NULL CHECK (queue_position > 0),
+        planned_start_at TEXT,
+        delivery_at TEXT NOT NULL,
+        priority TEXT NOT NULL CHECK (
+            priority IN ('LOW', 'NORMAL', 'HIGH', 'URGENT')
+        ),
+        status TEXT NOT NULL CHECK (
+            status IN ('QUEUED', 'IN_PROGRESS', 'ON_HOLD', 'COMPLETED', 'CANCELLED')
+        )
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mes_queue_position
+    ON mes_production_queue(queue_position)
+    """,
+)
+
+_MIGRATION_7 = (
+    """
+    CREATE TABLE IF NOT EXISTS mes_engine_order_links (
+        engine_order_id TEXT PRIMARY KEY
+            REFERENCES production_orders(order_id),
+        work_order_id TEXT NOT NULL
+            REFERENCES mes_work_orders(work_order_id),
+        customer_order_id TEXT NOT NULL
+            REFERENCES mes_customer_orders(customer_order_id),
+        UNIQUE (engine_order_id, work_order_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_work_order_tracking (
+        work_order_id TEXT PRIMARY KEY
+            REFERENCES mes_work_orders(work_order_id) ON DELETE CASCADE,
+        customer_order_id TEXT NOT NULL
+            REFERENCES mes_customer_orders(customer_order_id),
+        engine_order_ids_json TEXT NOT NULL DEFAULT '[]',
+        current_stage TEXT NOT NULL DEFAULT 'Queued',
+        production_start_at TEXT,
+        last_update_at TEXT NOT NULL,
+        completion_at TEXT,
+        actual_completed_quantity INTEGER NOT NULL DEFAULT 0
+            CHECK (actual_completed_quantity >= 0),
+        rejected_quantity INTEGER NOT NULL DEFAULT 0
+            CHECK (rejected_quantity >= 0),
+        reworked_quantity INTEGER NOT NULL DEFAULT 0
+            CHECK (reworked_quantity >= 0),
+        scrapped_quantity INTEGER NOT NULL DEFAULT 0
+            CHECK (scrapped_quantity >= 0)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_work_order_status_history (
+        history_id TEXT PRIMARY KEY,
+        work_order_id TEXT NOT NULL
+            REFERENCES mes_work_orders(work_order_id) ON DELETE CASCADE,
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        changed_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_mes_status_history_work_order
+    ON mes_work_order_status_history(work_order_id, changed_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_product_genealogy (
+        lamp_id TEXT PRIMARY KEY REFERENCES finished_lamps(lamp_id),
+        customer_order_id TEXT NOT NULL
+            REFERENCES mes_customer_orders(customer_order_id),
+        work_order_id TEXT NOT NULL
+            REFERENCES mes_work_orders(work_order_id),
+        engine_order_id TEXT NOT NULL
+            REFERENCES production_orders(order_id),
+        variant TEXT NOT NULL CHECK (variant IN ('Basic', 'Smart', 'Premium')),
+        aluminium_base_batch_id TEXT NOT NULL
+            REFERENCES component_batches(batch_id),
+        adjustable_arm_batch_id TEXT NOT NULL
+            REFERENCES component_batches(batch_id),
+        plastic_housing_batch_id TEXT NOT NULL
+            REFERENCES component_batches(batch_id),
+        led_module_batch_id TEXT NOT NULL
+            REFERENCES component_batches(batch_id),
+        assembly_record_id TEXT NOT NULL
+            REFERENCES assembly_records(assembly_id),
+        final_test_record_id TEXT NOT NULL
+            REFERENCES final_test_records(test_id),
+        packaging_record_id TEXT NOT NULL
+            REFERENCES packaging_records(package_id),
+        recorded_at TEXT NOT NULL,
+        UNIQUE (lamp_id, work_order_id),
+        UNIQUE (packaging_record_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_mes_genealogy_work_order
+    ON mes_product_genealogy(work_order_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_mes_genealogy_customer_order
+    ON mes_product_genealogy(customer_order_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mes_processed_factory_events (
+        event_id TEXT PRIMARY KEY REFERENCES factory_events(event_id),
+        processed_at TEXT NOT NULL
+    )
+    """,
+    """
+    INSERT OR IGNORE INTO mes_work_order_tracking
+        (work_order_id, customer_order_id, engine_order_ids_json, current_stage,
+         production_start_at, last_update_at, completion_at,
+         actual_completed_quantity, rejected_quantity, reworked_quantity,
+         scrapped_quantity)
+    SELECT work_order_id, customer_order_id, engine_order_ids_json,
+           CASE status
+               WHEN 'DRAFT' THEN 'Draft'
+               WHEN 'QUEUED' THEN 'Queued'
+               WHEN 'IN_PROGRESS' THEN 'In Progress'
+               WHEN 'COMPLETED' THEN 'Completed'
+               WHEN 'ON_HOLD' THEN 'On Hold'
+               WHEN 'CANCELLED' THEN 'Cancelled'
+           END,
+           start_at, created_at, completion_at,
+           actual_completed_quantity, 0, 0, 0
+    FROM mes_work_orders
+    """,
+    """
+    INSERT OR IGNORE INTO mes_work_order_status_history
+        (history_id, work_order_id, from_status, to_status, stage, changed_at,
+         details_json)
+    SELECT work_order_id || ':initial', work_order_id, '', status,
+           CASE status
+               WHEN 'DRAFT' THEN 'Draft'
+               WHEN 'QUEUED' THEN 'Queued'
+               WHEN 'IN_PROGRESS' THEN 'In Progress'
+               WHEN 'COMPLETED' THEN 'Completed'
+               WHEN 'ON_HOLD' THEN 'On Hold'
+               WHEN 'CANCELLED' THEN 'Cancelled'
+           END,
+           created_at, '{"source":"schema_migration"}'
+    FROM mes_work_orders
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS mes_product_genealogy_no_update
+    BEFORE UPDATE ON mes_product_genealogy
+    BEGIN
+        SELECT RAISE(ABORT, 'product genealogy is immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS mes_product_genealogy_no_delete
+    BEFORE DELETE ON mes_product_genealogy
+    BEGIN
+        SELECT RAISE(ABORT, 'product genealogy is immutable');
+    END
+    """,
+)
+
+_MIGRATION_8 = (
+    "ALTER TABLE production_orders ADD COLUMN request_key TEXT",
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_production_orders_request_key
+    ON production_orders(request_key)
+    WHERE request_key IS NOT NULL
+    """,
+)
+
+_MIGRATION_9 = (
+    "DROP INDEX IF EXISTS idx_production_orders_request_key",
+    """
+    CREATE INDEX idx_production_orders_request_key
+    ON production_orders(request_key)
+    WHERE request_key IS NOT NULL
+    """,
+)
+
+_MIGRATION_10 = (
+    "ALTER TABLE mes_customer_orders ADD COLUMN completion_at TEXT",
+    """
+    UPDATE mes_customer_orders
+    SET completion_at = (
+        SELECT MAX(work.completion_at)
+        FROM mes_work_orders AS work
+        WHERE work.customer_order_id = mes_customer_orders.customer_order_id
+    )
+    WHERE status = 'COMPLETED'
+        AND EXISTS (
+            SELECT 1 FROM mes_work_orders AS work
+            WHERE work.customer_order_id = mes_customer_orders.customer_order_id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM mes_work_orders AS work
+            WHERE work.customer_order_id = mes_customer_orders.customer_order_id
+                AND work.actual_completed_quantity < work.ordered_quantity
+        )
+    """,
+    """
+    CREATE TABLE mes_customer_order_status_history (
+        history_id TEXT PRIMARY KEY,
+        customer_order_id TEXT NOT NULL
+            REFERENCES mes_customer_orders(customer_order_id) ON DELETE CASCADE,
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        changed_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    """
+    CREATE INDEX idx_mes_customer_order_history
+    ON mes_customer_order_status_history(customer_order_id, changed_at, history_id)
+    """,
+    """
+    INSERT INTO mes_customer_order_status_history
+        (history_id, customer_order_id, from_status, to_status, changed_at,
+         details_json)
+    SELECT customer_order_id || ':schema-migration', customer_order_id, '',
+           status, COALESCE(completion_at, created_at),
+           '{"source":"schema_migration"}'
+    FROM mes_customer_orders
+    """,
+    """
+    CREATE TABLE mes_next_order_workflows (
+        completed_customer_order_id TEXT PRIMARY KEY
+            REFERENCES mes_customer_orders(customer_order_id),
+        decision TEXT NOT NULL DEFAULT 'PENDING'
+            CHECK (decision IN ('PENDING', 'YES', 'NO')),
+        prompted_at TEXT NOT NULL,
+        decided_at TEXT,
+        report_path TEXT,
+        creation_mode TEXT CHECK (creation_mode IN ('MANUAL', 'SAMPLE')),
+        next_customer_order_id TEXT UNIQUE,
+        next_customer_id TEXT REFERENCES mes_customers(customer_id)
+    )
+    """,
+)
+
+_MIGRATION_11 = (
+    """
+    CREATE TABLE engine_release_requests (
+        request_id TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+            status IN ('PENDING', 'ACKNOWLEDGED', 'REJECTED')
+        ),
+        response_json TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_engine_release_requests_status
+    ON engine_release_requests(status, updated_at)
+    """,
+)
+
+_MIGRATION_12 = (
+    """
+    CREATE TABLE engine_control_endpoint (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        host TEXT NOT NULL CHECK (host = '127.0.0.1'),
+        port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+        token TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+)
+
 
 def _serialize_timestamp(value: datetime) -> str:
     """Serialize an aware datetime as a normalized UTC ISO 8601 value."""
@@ -557,6 +893,41 @@ class Database:
                     for statement in _MIGRATION_5:
                         connection.execute(statement)
                     connection.execute("PRAGMA user_version = 5")
+                    version = 5
+                if version < 6:
+                    for statement in _MIGRATION_6:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 6")
+                    version = 6
+                if version < 7:
+                    for statement in _MIGRATION_7:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 7")
+                    version = 7
+                if version < 8:
+                    for statement in _MIGRATION_8:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 8")
+                    version = 8
+                if version < 9:
+                    for statement in _MIGRATION_9:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 9")
+                    version = 9
+                if version < 10:
+                    for statement in _MIGRATION_10:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 10")
+                    version = 10
+                if version < 11:
+                    for statement in _MIGRATION_11:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 11")
+                    version = 11
+                if version < 12:
+                    for statement in _MIGRATION_12:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 12")
         except Exception:
             connection.close()
             raise

@@ -135,6 +135,21 @@ def wait_until(application: QApplication, predicate: Any, timeout: float = 4.0) 
     return bool(predicate())
 
 
+def close_window(application: QApplication, window: MainWindow) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            QMessageBox,
+            "question",
+            lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+        )
+        window.close()
+    assert wait_until(
+        application,
+        lambda: not window.worker_thread.isRunning() and not window.isVisible(),
+        timeout=12.0,
+    )
+
+
 def make_services(
     path: str,
     *,
@@ -171,8 +186,7 @@ def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any
     assert window._fault_dialog is not None
     assert window.stack.count() == 6
     assert "not authenticated or configured" in window._fault_dialog.authorization_notice.text()
-    window.close()
-    assert not window.worker_thread.isRunning()
+    close_window(application, window)
 
 
 def test_default_service_factory_starts_with_engine_owned_fault_manager(
@@ -201,9 +215,8 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     monitor = window._pages[2]
     assert isinstance(monitor, MachineMonitorPage)
     assert "Cycle 40s" in monitor.cards[0].capacity_label.text()
-    window.close()
+    close_window(application, window)
     assert database_path.exists()
-    assert not window.worker_thread.isRunning()
 
 
 def test_controls_run_in_worker_and_database_closes_on_worker(
@@ -269,13 +282,172 @@ def test_controls_run_in_worker_and_database_closes_on_worker(
 
     window.start_button.click()
     assert wait_until(application, lambda: window._last_snapshot["engine_status"] == "RUNNING")
-    window.close()
-    assert not window.worker_thread.isRunning()
+    close_window(application, window)
     database = observations["database"]
     assert database.created_thread == worker_thread_id
     assert database.closed_thread == worker_thread_id
-    assert [action for action, _thread_id in calls].count("stop") == 1
+    assert [action for action, _thread_id in calls].count("stop") == 2
     assert [action for action, _thread_id in calls].count("force_stop") == 1
+
+
+def test_close_while_running_waits_for_current_operation_to_finish(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    calls: list[tuple[str, int]] = []
+    observations: dict[str, Any] = {}
+
+    def factory() -> RuntimeServices:
+        services = make_services(
+            str(tmp_path / "graceful-close.db"),
+            calls=calls,
+            observations=observations,
+        )
+        services.engine.set_simulation_speed(20)
+        services.engine.request_production(
+            LampVariant.BASIC,
+            shipping_information={"source": "graceful-close-test"},
+        )
+        services.engine.start()
+        return services
+
+    window = MainWindow(factory)
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot["engine_status"] == "RUNNING",
+    )
+    assert any(
+        machine["job"] is not None and machine["job"]["status"] == "RUNNING"
+        for machine in window._last_snapshot["machines"]
+    )
+
+    close_window(application, window)
+
+    assert any(action == "stop" for action, _thread_id in calls)
+    assert not any(action == "force_stop" for action, _thread_id in calls)
+    assert window._last_snapshot["engine_status"] == "STOPPED"
+    database = observations["database"]
+    with Database(database.path) as reopened:
+        with reopened.read_connection() as connection:
+            assert connection.execute(
+                "SELECT COUNT(*) FROM machine_interruption_records"
+            ).fetchone()[0] == 0
+
+
+def test_close_while_stopping_waits_for_the_engine_to_reach_stopped(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    calls: list[tuple[str, int]] = []
+
+    def factory() -> RuntimeServices:
+        services = make_services(str(tmp_path / "stopping-close.db"), calls=calls)
+        services.engine.set_simulation_speed(20)
+        services.engine.request_production(
+            LampVariant.BASIC,
+            shipping_information={"source": "stopping-close-test"},
+        )
+        services.engine.start()
+        return services
+
+    window = MainWindow(factory)
+    window.show()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot is not None
+        and window._last_snapshot["engine_status"] == "RUNNING",
+    )
+    window.stop_button.click()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot["engine_status"] == "STOPPING",
+    )
+
+    close_window(application, window)
+
+    assert window._last_snapshot["engine_status"] == "STOPPED"
+    assert [action for action, _thread_id in calls].count("stop") == 2
+    assert not any(action == "force_stop" for action, _thread_id in calls)
+
+
+def test_cancelling_running_close_leaves_production_and_worker_active(
+    application: QApplication,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, int]] = []
+
+    def factory() -> RuntimeServices:
+        services = make_services(str(tmp_path / "cancel-close.db"), calls=calls)
+        services.engine.start()
+        return services
+
+    window = MainWindow(factory)
+    window.show()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot is not None
+        and window._last_snapshot["engine_status"] == "RUNNING",
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Cancel,
+    )
+
+    window.close()
+    application.processEvents()
+
+    assert window.isVisible()
+    assert window.worker_thread.isRunning()
+    assert window._last_snapshot["engine_status"] == "RUNNING"
+    assert not any(action == "stop" for action, _thread_id in calls)
+
+    window.stop_button.click()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot["engine_status"] == "STOPPED",
+    )
+    close_window(application, window)
+
+
+def test_stopped_close_does_not_block_while_worker_closes_database(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    close_started = threading.Event()
+    allow_database_close = threading.Event()
+
+    class DelayedCloseDatabase(RecordingDatabase):
+        def close(self) -> None:
+            close_started.set()
+            allow_database_close.wait(timeout=5)
+            super().close()
+
+    def factory() -> RuntimeServices:
+        database = DelayedCloseDatabase(str(tmp_path / "async-close.db"))
+        engine = RecordingEngine(database, [])
+        return RuntimeServices(database, engine, FakeFaultManager())
+
+    window = MainWindow(factory)
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    started_at = time.monotonic()
+    window.close()
+    assert time.monotonic() - started_at < 0.5
+    try:
+        assert wait_until(application, close_started.is_set)
+        assert window.worker_thread.isRunning()
+        assert window.isVisible()
+    finally:
+        allow_database_close.set()
+    assert wait_until(
+        application,
+        lambda: not window.worker_thread.isRunning() and not window.isVisible(),
+        timeout=5.0,
+    )
 
 
 def test_fault_records_and_admin_gated_actions(
@@ -355,7 +527,7 @@ def test_fault_records_and_admin_gated_actions(
         ("fault-17", "operator", "Inspection complete", "quarantine"),
     )
 
-    window.close()
+    close_window(application, window)
 
 
 def test_fault_recovery_is_operator_action_after_administrator_resolution(
@@ -457,7 +629,7 @@ def test_machine_monitor_routes_individual_pause_and_resume_to_engine(
             for machine in window._last_snapshot["machines"]
         ),
     )
-    window.close()
+    close_window(application, window)
 
 
 def test_worker_errors_are_visible_in_window(
@@ -483,4 +655,4 @@ def test_worker_errors_are_visible_in_window(
     window.start_button.click()
     assert wait_until(application, lambda: window.error_banner.isVisible())
     assert "interlock is not satisfied" in window.error_banner.text()
-    window.close()
+    close_window(application, window)

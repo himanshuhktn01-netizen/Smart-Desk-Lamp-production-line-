@@ -1,6 +1,5 @@
 """Unit tests for the SQLite persistence layer."""
 
-import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -16,6 +15,7 @@ from lampline.core.models import (
     ProductionItem,
 )
 from lampline.storage.database import Database, SCHEMA_VERSION
+from lampline.storage.sqlite_driver import sqlite3
 
 
 @pytest.fixture
@@ -213,6 +213,17 @@ def test_fault_schema_migration_preserves_existing_records(tmp_path):
         database.insert_machine(machine)
         database.insert_fault(fault)
         with database.transaction() as connection:
+            connection.execute("DROP TABLE engine_control_endpoint")
+            connection.execute("DROP INDEX idx_engine_release_requests_status")
+            connection.execute("DROP TABLE engine_release_requests")
+            connection.execute("DROP TABLE mes_next_order_workflows")
+            connection.execute("DROP INDEX idx_mes_customer_order_history")
+            connection.execute("DROP TABLE mes_customer_order_status_history")
+            connection.execute(
+                "ALTER TABLE mes_customer_orders DROP COLUMN completion_at"
+            )
+            connection.execute("DROP INDEX idx_production_orders_request_key")
+            connection.execute("ALTER TABLE production_orders DROP COLUMN request_key")
             connection.execute("DROP INDEX idx_fault_active_condition")
             connection.execute("DROP INDEX idx_fault_action_history_fault")
             connection.execute("DROP INDEX idx_machine_interruptions_fault")
