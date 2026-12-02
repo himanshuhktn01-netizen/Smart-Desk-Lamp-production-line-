@@ -92,7 +92,7 @@ def test_mes_window_starts_navigates_and_closes_worker_services(
     )
     window.show()
     assert wait_until(application, lambda: window._snapshot is not None)
-    assert len(window._pages) == len(PAGE_LABELS) == 7
+    assert len(window._pages) == len(PAGE_LABELS) == 8
     assert tuple(button.text() for button in window._nav_buttons) == PAGE_LABELS
     for index, button in enumerate(window._nav_buttons):
         button.click()
@@ -247,6 +247,55 @@ def test_customer_order_queue_and_report_actions_run_in_worker(
     assert wait_until(application, lambda: "Report exported:" in reports.feedback.text())
     report_path = Path(reports.feedback.text().split("Report exported: ", 1)[1])
     assert report_path.is_file()
+    window.close()
+
+
+def test_demo_order_delete_controls_confirm_and_refresh(
+    application: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observations: dict[str, Any] = {}
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    window = MESMainWindow(
+        runtime_factory(
+            tmp_path / "demo-delete.db", tmp_path / "reports", observations
+        )
+    )
+    window.show()
+    assert wait_until(application, lambda: window._snapshot is not None)
+
+    window._request("create_sample_orders", {"count": 1})
+    assert wait_until(
+        application,
+        lambda: len(window._snapshot["customer_orders"]) == 1,
+    )
+    page = window._page(CustomerOrdersPage)
+    assert page.delete_demo_button.isEnabled() is False
+    page.table.selectRow(0)
+    assert page.delete_demo_button.isEnabled()
+    page.delete_demo_button.click()
+    assert wait_until(application, lambda: not window._snapshot["customer_orders"])
+
+    window._request("create_sample_orders", {"count": 1})
+    assert wait_until(
+        application,
+        lambda: len(window._snapshot["customer_orders"]) == 1,
+    )
+    order_id = window._snapshot["customer_orders"][0].customer_order_id
+    window._request("cancel_customer_order", {"customer_order_id": order_id})
+    assert wait_until(
+        application,
+        lambda: window._snapshot["customer_orders"][0].status.value == "Cancelled",
+    )
+    assert page.clear_cancelled_demos_button.isEnabled()
+    page.clear_cancelled_demos_button.click()
+    assert wait_until(application, lambda: not window._snapshot["customer_orders"])
     window.close()
 
 

@@ -7,6 +7,7 @@ SQLite connections opened in URI read-only mode.
 from __future__ import annotations
 
 import json
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,7 @@ from lampline.core.models import (
 from lampline.storage.sqlite_driver import sqlite3
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 14
 DEFAULT_DATABASE_PATH = Path("data") / "lampline.db"
 BUSY_TIMEOUT_SECONDS = 5.0
 
@@ -800,6 +801,91 @@ _MIGRATION_12 = (
     """,
 )
 
+_MIGRATION_13 = (
+    """
+    CREATE TABLE IF NOT EXISTS simulation_settings (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        auto_demo_mode INTEGER NOT NULL DEFAULT 1 CHECK (auto_demo_mode IN (0, 1)),
+        auto_demo_orders INTEGER NOT NULL DEFAULT 1 CHECK (auto_demo_orders IN (0, 1)),
+        auto_inventory_replenishment INTEGER NOT NULL DEFAULT 1
+            CHECK (auto_inventory_replenishment IN (0, 1)),
+        auto_qc INTEGER NOT NULL DEFAULT 1 CHECK (auto_qc IN (0, 1)),
+        auto_final_test INTEGER NOT NULL DEFAULT 1 CHECK (auto_final_test IN (0, 1)),
+        sample_order_quantity INTEGER NOT NULL DEFAULT 5
+            CHECK (sample_order_quantity > 0),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inventory_bootstrap_state (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        initialized INTEGER NOT NULL DEFAULT 0 CHECK (initialized IN (0, 1)),
+        initialized_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inventory_replenishment_rules (
+        material_name TEXT PRIMARY KEY
+            REFERENCES raw_material_inventory(material_name),
+        category TEXT NOT NULL CHECK (category IN ('raw', 'purchased')),
+        reorder_threshold REAL NOT NULL CHECK (reorder_threshold >= 0),
+        target_level REAL NOT NULL CHECK (target_level > 0),
+        last_replenished_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS factory_notifications (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        notification_id TEXT NOT NULL UNIQUE,
+        dedup_key TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        severity TEXT NOT NULL
+            CHECK (severity IN ('INFO', 'WARNING', 'CRITICAL', 'SUCCESS')),
+        message TEXT NOT NULL,
+        machine_id TEXT,
+        order_id TEXT,
+        component_id TEXT,
+        acknowledged INTEGER NOT NULL DEFAULT 0
+            CHECK (acknowledged IN (0, 1)),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_factory_notifications_seq
+    ON factory_notifications(sequence DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine_host_process (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        pid INTEGER NOT NULL,
+        started_at TEXT NOT NULL
+    )
+    """,
+)
+
+_MIGRATION_14 = (
+    """
+    CREATE TABLE IF NOT EXISTS demo_production_runs (
+        run_id TEXT PRIMARY KEY,
+        profile TEXT NOT NULL CHECK (profile IN ('BASIC_ONLY', 'MULTI_VARIANT')),
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'COMPLETED', 'STOPPED')),
+        generated_order_count INTEGER NOT NULL DEFAULT 0
+            CHECK (generated_order_count BETWEEN 0 AND 10),
+        completed_order_count INTEGER NOT NULL DEFAULT 0
+            CHECK (completed_order_count BETWEEN 0 AND 10),
+        packaged_quantity INTEGER NOT NULL DEFAULT 0 CHECK (packaged_quantity >= 0),
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_demo_production_runs_active
+        ON demo_production_runs(status) WHERE status = 'ACTIVE'
+    """,
+)
+
 
 def _serialize_timestamp(value: datetime) -> str:
     """Serialize an aware datetime as a normalized UTC ISO 8601 value."""
@@ -858,17 +944,30 @@ class Database:
                 f"PRAGMA busy_timeout = {int(self.busy_timeout * 1000)}"
             )
             connection.execute("PRAGMA foreign_keys = ON")
-            journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            wal_deadline = time.monotonic() + self.busy_timeout
+            while True:
+                try:
+                    journal_mode = connection.execute(
+                        "PRAGMA journal_mode = WAL"
+                    ).fetchone()[0]
+                    break
+                except sqlite3.OperationalError as error:
+                    if (
+                        "locked" not in str(error).casefold()
+                        or time.monotonic() >= wal_deadline
+                    ):
+                        raise
+                    time.sleep(min(0.05, wal_deadline - time.monotonic()))
             if str(journal_mode).lower() != "wal":
                 raise RuntimeError(f"Unable to enable WAL journal mode: {journal_mode}")
 
-            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version > SCHEMA_VERSION:
-                raise RuntimeError(
-                    f"Database schema version {version} is newer than supported "
-                    f"version {SCHEMA_VERSION}"
-                )
             with self._transaction_on(connection):
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                if version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema version {version} is newer than supported "
+                        f"version {SCHEMA_VERSION}"
+                    )
                 if version < 1:
                     for statement in _SCHEMA:
                         connection.execute(statement)
@@ -928,6 +1027,45 @@ class Database:
                     for statement in _MIGRATION_12:
                         connection.execute(statement)
                     connection.execute("PRAGMA user_version = 12")
+                    version = 12
+                if version < 13:
+                    for statement in _MIGRATION_13:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 13")
+                    version = 13
+                if version < 14:
+                    for statement in _MIGRATION_14:
+                        connection.execute(statement)
+                    order_columns = {
+                        row["name"]
+                        for row in connection.execute(
+                            "PRAGMA table_info(mes_customer_orders)"
+                        )
+                    }
+                    if "demo_run_id" not in order_columns:
+                        connection.execute(
+                            """
+                            ALTER TABLE mes_customer_orders
+                                ADD COLUMN demo_run_id TEXT
+                                REFERENCES demo_production_runs(run_id)
+                            """
+                        )
+                    if "demo_order_number" not in order_columns:
+                        connection.execute(
+                            """
+                            ALTER TABLE mes_customer_orders
+                                ADD COLUMN demo_order_number INTEGER
+                            """
+                        )
+                    connection.execute(
+                        """
+                        CREATE UNIQUE INDEX IF NOT EXISTS
+                            uq_mes_customer_orders_demo_run_number
+                        ON mes_customer_orders(demo_run_id, demo_order_number)
+                        WHERE demo_run_id IS NOT NULL
+                        """
+                    )
+                    connection.execute("PRAGMA user_version = 14")
         except Exception:
             connection.close()
             raise

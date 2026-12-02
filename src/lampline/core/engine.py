@@ -194,10 +194,12 @@ class ProductionEngine:
         final_testing: Optional[FinalTesting] = None,
         packaging: Optional[Packaging] = None,
         fault_authorize: Optional[AuthorizationCheck] = None,
+        auto_demo_mode: bool = False,
     ) -> None:
         self.database = database
         self.configuration = configuration
         self._clock = clock
+        self._auto_demo_mode = bool(auto_demo_mode)
         self._manufacturer = ComponentManufacturer(configuration)
         self.inventory = inventory or InventoryManager(
             database, configuration=configuration
@@ -421,6 +423,17 @@ class ProductionEngine:
         return self._status
 
     @property
+    def auto_demo_mode(self) -> bool:
+        """Return whether automatic demo QC, testing, and replenishment are enabled."""
+
+        return self._auto_demo_mode
+
+    def set_auto_demo_mode(self, enabled: bool) -> None:
+        """Enable or disable automatic demo QC, final testing, and replenishment."""
+
+        self._auto_demo_mode = bool(enabled)
+
+    @property
     def pacing(self) -> PacingSnapshot:
         """Return current pacing and simulation clock values."""
 
@@ -598,9 +611,20 @@ class ProductionEngine:
                     job.status = RuntimeJobStatus.QUEUED
                     self._persist_job(job)
         self._status = EngineStatus.RUNNING
+        if self._auto_demo_mode:
+            from lampline.core.demo_bootstrap import DemoInventoryService
+
+            DemoInventoryService(
+                self.database,
+                self.inventory,
+                self.final_testing,
+                clock=self._clock,
+            ).ensure_initialized()
         self._persist_engine_state()
         self._record_event("production.started", {})
         self._schedule_work(set())
+        if self._auto_demo_mode:
+            self._process_auto_demo_step()
 
     def stop(self) -> None:
         """Request a graceful stop after every active machine's current operation."""
@@ -773,6 +797,22 @@ class ProductionEngine:
         self._persist_engine_state()
         self._record_event("production.reset", {"history_preserved": True})
 
+    def clear_after_factory_reset(self) -> None:
+        """Clear cached runtime state after factory-reset database changes commit."""
+
+        if self._status is not EngineStatus.STOPPED or self._has_running_jobs():
+            raise RuntimeError("engine must be stopped and idle before clearing runtime state")
+        for runtime in self._runtimes.values():
+            runtime.clear_jobs()
+        self._machine_pause_requested.clear()
+        self._machine_fault_holds.clear()
+        self._block_reasons.clear()
+        self._status = EngineStatus.STOPPED
+        self._pacing = ProductionPacing(
+            simulation_speed=self._pacing.simulation_speed
+        )
+        self.state_manager.clear_after_factory_reset(self._now())
+
     def advance(self, real_elapsed_seconds: Real) -> float:
         """Advance deterministically; return simulated seconds actually elapsed."""
 
@@ -788,6 +828,8 @@ class ProductionEngine:
         remaining = float(real_elapsed_seconds) * self._pacing.simulation_speed
         requested = remaining
         blocked_orders: set[str] = set()
+        if self._auto_demo_mode and self._status is EngineStatus.RUNNING:
+            self._process_auto_demo_step()
         self._schedule_work(blocked_orders)
         while remaining > 1e-12:
             if self._status is EngineStatus.STOPPING and not self._has_running_jobs():
@@ -868,6 +910,8 @@ class ProductionEngine:
             for job in completed:
                 if job.status is RuntimeJobStatus.RUNNING:
                     self._handle_completed_job(job)
+            if self._auto_demo_mode and self._status is EngineStatus.RUNNING:
+                self._process_auto_demo_step()
             self._schedule_work(blocked_orders)
 
             if self._status is EngineStatus.STOPPING and not self._has_running_jobs():
@@ -877,6 +921,43 @@ class ProductionEngine:
         self._refresh_machine_states()
         self._persist_engine_state()
         return requested - remaining
+
+    def _process_auto_demo_step(self) -> None:
+        """Process automatic demo stock replenishment, QC, and final testing."""
+
+        from lampline.core.demo_bootstrap import DemoInventoryService
+        from lampline.core.settings import (
+            SimulationSettingsStore,
+            default_final_test_results,
+        )
+
+        settings = SimulationSettingsStore(self.database).get_settings()
+        if not settings.auto_demo_mode:
+            return
+        if settings.auto_inventory_replenishment:
+            DemoInventoryService(
+                self.database,
+                self.inventory,
+                self.final_testing,
+                clock=self._clock,
+            ).replenish_low_stock()
+        if settings.auto_qc:
+            for pending in self.pending_component_inspections():
+                if not self.quality.inspection_history(pending.batch_id):
+                    self.submit_component_inspection(
+                        pending.batch_id,
+                        InspectionOutcome.PASS,
+                        inspected_at=self._now(),
+                    )
+        if settings.auto_final_test:
+            for pending in self.pending_final_tests():
+                if not self.final_testing.test_history(pending.lamp_id):
+                    self.submit_final_test_results(
+                        pending.order_id,
+                        default_final_test_results(pending.variant),
+                        FinalTestOutcome.PASS,
+                        tested_at=self._now(),
+                    )
 
     def actual_output_count(self) -> int:
         """Return the count of genuinely packaged lamps from persistent records."""
@@ -949,22 +1030,42 @@ class ProductionEngine:
                 defect_description=defect_description,
                 defect_reason=defect_reason,
                 repairable=repairable,
-                inspected_at=inspected_at,
+                inspected_at=inspected_at or self._now(),
             )
 
         disposition = self.rework.process_inspection(inspection)
         if inspection.outcome is InspectionOutcome.PASS:
             try:
-                self.inventory.deposit(batch_id, job.component_type)
+                component_bin = self.inventory.deposit(batch_id, job.component_type)
             except BinFullError:
                 job.status = RuntimeJobStatus.WAITING_BIN
                 self._block_reasons[job.machine_id] = "approved component BIN is full"
+                self._record_event(
+                    "inventory.bin_full",
+                    {
+                        "order_id": job.order_id,
+                        "batch_id": batch_id,
+                        "component_type": job.component_type.value,
+                        "machine_id": job.machine_id,
+                    },
+                )
             except DuplicateComponentError:
                 if not self._component_was_deposited(batch_id):
                     raise
                 job.status = RuntimeJobStatus.COMPLETED
             else:
                 job.status = RuntimeJobStatus.COMPLETED
+                self._record_event(
+                    "inventory.component_deposited",
+                    {
+                        "order_id": job.order_id,
+                        "batch_id": batch_id,
+                        "component_type": job.component_type.value,
+                        "machine_id": job.machine_id,
+                        "bin_quantity": component_bin.quantity,
+                        "bin_capacity": component_bin.capacity,
+                    },
+                )
         elif inspection.outcome is InspectionOutcome.REWORK_REQUIRED:
             job.status = RuntimeJobStatus.WAITING_REWORK
         else:
@@ -1077,7 +1178,7 @@ class ProductionEngine:
             operation_results,
             outcome,
             defect_reason=defect_reason,
-            tested_at=tested_at,
+            tested_at=tested_at or self._now(),
         )
         job.status = RuntimeJobStatus.COMPLETED
         self._persist_job(job)
@@ -1553,7 +1654,9 @@ class ProductionEngine:
                 )
                 break
             try:
-                record = self.assembly.assemble(LampVariant(row["variant"]))
+                record = self.assembly.assemble(
+                    LampVariant(row["variant"]), assembled_at=self._now()
+                )
             except InsufficientComponentsError:
                 self._set_order_status(
                     order_id, ProductionOrderStatus.WAITING_COMPONENTS
@@ -1598,6 +1701,18 @@ class ProductionEngine:
                     },
                 },
             )
+            self._record_event(
+                "inventory.component_consumed",
+                {
+                    "order_id": order_id,
+                    "lamp_id": record.lamp_id,
+                    "machine_id": self.configuration.assembly_machine_id,
+                    "component_batch_ids": {
+                        component.value: batch_id
+                        for component, batch_id in record.component_batch_ids.items()
+                    },
+                },
+            )
 
     def _retry_waiting_bin(self) -> None:
         for runtime in self._runtimes.values():
@@ -1624,7 +1739,7 @@ class ProductionEngine:
             self._persist_job(job)
             return
         try:
-            self.inventory.deposit(job.subject_id, job.component_type)
+            component_bin = self.inventory.deposit(job.subject_id, job.component_type)
         except BinFullError:
             job.status = RuntimeJobStatus.WAITING_BIN
             self._block_reasons[job.machine_id] = "approved component BIN is full"
@@ -1634,6 +1749,17 @@ class ProductionEngine:
             job.status = RuntimeJobStatus.COMPLETED
         else:
             job.status = RuntimeJobStatus.COMPLETED
+            self._record_event(
+                "inventory.component_deposited",
+                {
+                    "order_id": job.order_id,
+                    "batch_id": job.subject_id,
+                    "component_type": job.component_type.value,
+                    "machine_id": job.machine_id,
+                    "bin_quantity": component_bin.quantity,
+                    "bin_capacity": component_bin.capacity,
+                },
+            )
         self._persist_job(job)
 
     def _component_was_deposited(self, batch_id: str) -> bool:
@@ -1819,7 +1945,9 @@ class ProductionEngine:
                 raise ValueError(f"unknown production order: {job.order_id}")
             try:
                 package = self.packaging.package(
-                    job.subject_id, order.shipping_information
+                    job.subject_id,
+                    order.shipping_information,
+                    packaged_at=self._now(),
                 )
             except (BOMNotConfiguredError, InsufficientMaterialError):
                 job.status = RuntimeJobStatus.WAITING_MATERIAL
@@ -1944,6 +2072,20 @@ class ProductionEngine:
             if current is MachineState.FAULT and fault_state is not None:
                 continue
             self._transition(machine_id, target, reason)
+            if current is not target:
+                if target is MachineState.BLOCKED_WAITING:
+                    self._record_event(
+                        "machine.blocked",
+                        {"machine_id": machine_id, "reason": reason},
+                    )
+                elif current is MachineState.BLOCKED_WAITING and target in (
+                    MachineState.RUNNING,
+                    MachineState.IDLE,
+                ):
+                    self._record_event(
+                        "machine.resumed",
+                        {"machine_id": machine_id, "reason": reason},
+                    )
 
     def _has_waiting_jobs(self, machine_id: str) -> bool:
         return any(

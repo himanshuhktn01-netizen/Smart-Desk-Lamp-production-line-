@@ -8,9 +8,12 @@ from uuid import uuid4
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -29,16 +32,20 @@ from HMI.mes.pages import (
     ReportsPage,
     WorkOrdersPage,
 )
+from HMI.pages.notifications import NotificationsDialog
+from HMI.pages.production_line import ProductionLinePage
 from HMI.styles import apply_industrial_theme
 from HMI.mes.workers import (
     MESRuntimeFactory,
     MESWorker,
     create_mes_runtime_services,
 )
+from lampline.core.factory_reset import FACTORY_RESET_CONFIRMATION
 
 
 PAGE_LABELS = (
     "Dashboard",
+    "Production Line",
     "Customer Orders",
     "Work Orders",
     "Production Queue",
@@ -65,9 +72,11 @@ class MESMainWindow(QMainWindow):
         self.setMinimumSize(1080, 680)
         self.resize(1440, 900)
         self._shutdown_requested = False
+        self._factory_reset_pending = False
         self._snapshot: dict[str, object] | None = None
         self._announced_completion_ids: set[str] = set()
         self._pending_actions: dict[str, str] = {}
+        self._notifications_dialog: NotificationsDialog | None = None
         self._pages: list[QWidget] = []
         self._nav_buttons: list[QPushButton] = []
 
@@ -93,6 +102,7 @@ class MESMainWindow(QMainWindow):
         self.stack = QStackedWidget(central)
         constructors: tuple[Callable[[], QWidget], ...] = (
             DashboardPage,
+            ProductionLinePage,
             CustomerOrdersPage,
             WorkOrdersPage,
             ProductionQueuePage,
@@ -116,6 +126,16 @@ class MESMainWindow(QMainWindow):
             if action_signal is not None:
                 action_signal.connect(self._on_page_action)
         side_layout.addStretch(1)
+        self.notifications_button = QPushButton("Notifications", sidebar)
+        self.notifications_button.setObjectName("notifications_button")
+        self.notifications_button.clicked.connect(self.open_notifications_dialog)
+        side_layout.addWidget(self.notifications_button)
+        self.factory_reset_button = QPushButton(
+            "Factory Reset – Clear All\nProduction Data", sidebar
+        )
+        self.factory_reset_button.setObjectName("danger")
+        self.factory_reset_button.clicked.connect(self._confirm_factory_reset)
+        side_layout.addWidget(self.factory_reset_button)
 
         content = QWidget(central)
         content_layout = QVBoxLayout(content)
@@ -127,7 +147,28 @@ class MESMainWindow(QMainWindow):
         self.engine_status_label = QLabel("Connecting…")
         self.engine_status_label.setObjectName("status_value")
         toolbar_layout.addWidget(self.engine_status_label)
+        self.production_profile_label = QLabel("NEXT RUN · MULTI VARIANT")
+        self.production_profile_label.setObjectName("status_value")
+        toolbar_layout.addWidget(self.production_profile_label)
+        self.demo_run_progress_label = QLabel("DEMO RUN · no run yet")
+        self.demo_run_progress_label.setObjectName("subtle")
+        toolbar_layout.addWidget(self.demo_run_progress_label)
+        self.current_order_label = QLabel("CURRENT ORDER · —")
+        self.current_order_label.setObjectName("subtle")
+        toolbar_layout.addWidget(self.current_order_label)
         toolbar_layout.addStretch(1)
+        self.auto_demo_checkbox = QCheckBox("Auto Demo Mode", toolbar)
+        self.auto_demo_checkbox.setChecked(True)
+        self.auto_demo_checkbox.toggled.connect(
+            lambda checked: self._request("set_auto_demo_mode", {"enabled": checked})
+        )
+        toolbar_layout.addWidget(self.auto_demo_checkbox)
+        self.start_production_button = QPushButton("Start Production", toolbar)
+        self.start_production_button.setObjectName("primary")
+        self.start_production_button.clicked.connect(
+            lambda: self._request("start_production", {})
+        )
+        toolbar_layout.addWidget(self.start_production_button)
         self.refresh_button = QPushButton("Refresh MES data", toolbar)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         toolbar_layout.addWidget(self.refresh_button)
@@ -182,6 +223,19 @@ class MESMainWindow(QMainWindow):
             if not self._confirm(
                 "Cancel customer order",
                 "Cancel this order and its unreleased work orders? Persisted history will be retained.",
+            ):
+                return
+        if action == "delete_demo_order":
+            if not self._confirm(
+                "Delete demo order",
+                "Permanently delete this unlinked draft or cancelled demo order? "
+                "Orders with production history cannot be deleted.",
+            ):
+                return
+        if action == "clear_cancelled_demo_orders":
+            if not self._confirm(
+                "Clear cancelled demo orders",
+                "Delete all cancelled demo orders that have no linked work or production history?",
             ):
                 return
         if action == "confirm_customer_order":
@@ -260,10 +314,76 @@ class MESMainWindow(QMainWindow):
         self._pending_actions[request_id] = action
         self.action_requested.emit(request_id, action, payload)
 
+    def _confirm_factory_reset(self) -> None:
+        if self._factory_reset_pending:
+            return
+        if (
+            self._snapshot is None
+            or self._snapshot.get("engine_connection") != "Connected"
+            or self._snapshot.get("engine_status") != "STOPPED"
+        ):
+            self._show_error(
+                "Factory reset requires a connected production engine in STOPPED state."
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Factory Reset – Clear All Production Data",
+            "This permanently clears production, MES, inventory, quality, fault, "
+            "notification, and generated report history. Configuration is preserved. "
+            "No new order is created until Start is clicked. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        confirmation, accepted = QInputDialog.getText(
+            self,
+            "Confirm Factory Reset",
+            f"Type exactly: {FACTORY_RESET_CONFIRMATION}",
+            QLineEdit.EchoMode.Normal,
+        )
+        if not accepted:
+            return
+        if confirmation != FACTORY_RESET_CONFIRMATION:
+            self._show_error(
+                f"Factory reset cancelled: type {FACTORY_RESET_CONFIRMATION} exactly."
+            )
+            return
+        self._factory_reset_pending = True
+        self.factory_reset_button.setEnabled(False)
+        self._request("factory_reset", {"confirmation": confirmation})
+
+    def open_notifications_dialog(self) -> None:
+        """Open the shared factory notifications window."""
+
+        if self._notifications_dialog is None:
+            self._notifications_dialog = NotificationsDialog(self)
+            self._notifications_dialog.acknowledge_all_requested.connect(
+                lambda: self._request("acknowledge_notifications", {})
+            )
+            self._notifications_dialog.finished.connect(self._notifications_dialog_closed)
+        if self._snapshot is not None:
+            self._notifications_dialog.update_snapshot(self._snapshot)
+        self._notifications_dialog.show()
+        self._notifications_dialog.raise_()
+        self._notifications_dialog.activateWindow()
+
+    def _notifications_dialog_closed(self, result: int) -> None:
+        del result
+        if self._notifications_dialog is not None:
+            self._notifications_dialog.deleteLater()
+            self._notifications_dialog = None
+
     def _on_snapshot(self, snapshot: object) -> None:
         if not isinstance(snapshot, dict):
             return
         self._snapshot = snapshot
+        self.factory_reset_button.setEnabled(
+            snapshot.get("engine_connection") == "Connected"
+            and snapshot.get("engine_status") == "STOPPED"
+            and not self._factory_reset_pending
+        )
         if snapshot.get("engine_connection") == "Connected":
             self.engine_status_label.setText(
                 str(snapshot.get("engine_status", "Unknown"))
@@ -277,10 +397,61 @@ class MESMainWindow(QMainWindow):
             self.engine_status_label.setToolTip(
                 str(snapshot.get("engine_error", "The operator production engine is unavailable."))
             )
+        demo_run = snapshot.get("demo_run")
+        if isinstance(demo_run, dict):
+            profile = str(demo_run.get("profile", "")).replace("_", " ")
+            prefix = "RUN PROFILE" if demo_run.get("status") == "ACTIVE" else "LAST PROFILE"
+            self.production_profile_label.setText(f"{prefix} · {profile}")
+            self.demo_run_progress_label.setText(
+                f"RUN {demo_run.get('status', 'UNKNOWN')} · "
+                f"{demo_run.get('completed_order_count', 0)}/10 done · "
+                f"{demo_run.get('generated_order_count', 0)}/10 orders · "
+                f"{demo_run.get('packaged_quantity', 0)} packed"
+            )
+            self.demo_run_progress_label.setToolTip(
+                f"Run {demo_run.get('run_id', '')}: "
+                f"{demo_run.get('completed_order_count', 0)} of 10 orders complete; "
+                f"{demo_run.get('generated_order_count', 0)} generated; "
+                f"{demo_run.get('packaged_quantity', 0)} lamps packaged."
+            )
+        else:
+            self.production_profile_label.setText("NEXT RUN · MULTI VARIANT")
+            self.demo_run_progress_label.setText("DEMO RUN · no run yet")
+        current_order = snapshot.get("current_order")
+        if isinstance(current_order, dict):
+            customer_order_id = str(current_order.get("customer_order_id", "—"))
+            self.current_order_label.setText(
+                f"ORDER {customer_order_id[:8]} · "
+                f"{current_order.get('actual_completed_quantity', 0)}/"
+                f"{current_order.get('planned_quantity', 0)}"
+            )
+            self.current_order_label.setToolTip(
+                f"Customer order {customer_order_id}; work order "
+                f"{current_order.get('work_order_id', '')}; "
+                f"{current_order.get('actual_completed_quantity', 0)} of "
+                f"{current_order.get('planned_quantity', 0)} planned lamps completed."
+            )
+        else:
+            self.current_order_label.setText("ORDER · —")
+            self.current_order_label.setToolTip("")
         for page in self._pages:
             updater = getattr(page, "update_snapshot", None)
             if callable(updater):
                 updater(snapshot)
+        notifications = snapshot.get("notifications", ())
+        if isinstance(notifications, (list, tuple)):
+            unread = sum(
+                1 for item in notifications if isinstance(item, dict) and not item.get("acknowledged")
+            )
+            self.notifications_button.setText(
+                f"Notifications ({unread})" if unread else "Notifications"
+            )
+        if self._notifications_dialog is not None:
+            self._notifications_dialog.update_snapshot(snapshot)
+        if "auto_demo_mode" in snapshot:
+            self.auto_demo_checkbox.blockSignals(True)
+            self.auto_demo_checkbox.setChecked(bool(snapshot["auto_demo_mode"]))
+            self.auto_demo_checkbox.blockSignals(False)
         for prompt in snapshot.get("prompts", ()):
             customer_order_id = prompt.customer_order_id
             if customer_order_id in self._announced_completion_ids:
@@ -308,6 +479,15 @@ class MESMainWindow(QMainWindow):
 
     def _on_action_completed(self, request_id: str, action: str, result: object) -> None:
         self._pending_actions.pop(request_id, None)
+        if action == "factory_reset":
+            self._factory_reset_pending = False
+            self.factory_reset_button.setEnabled(True)
+            QMessageBox.information(
+                self,
+                "Factory reset complete",
+                "Production data and generated reports were cleared. No order was "
+                "created; click Start Production when ready.",
+            )
         self.error_banner.hide()
         self.statusBar().showMessage(
             f"{action.replace('_', ' ').title()} completed.", 5000
@@ -361,6 +541,18 @@ class MESMainWindow(QMainWindow):
                 f"Draft customer order {result.customer_order_id} saved. "
                 "Confirm it before generating work orders.",
             )
+        elif action == "delete_demo_order":
+            QMessageBox.information(
+                self,
+                "Demo order deleted",
+                f"Demo order {result} was deleted. Production history was not modified.",
+            )
+        elif action == "clear_cancelled_demo_orders":
+            QMessageBox.information(
+                self,
+                "Cancelled demo orders cleared",
+                f"Deleted {len(result)} eligible cancelled demo order(s).",
+            )
         elif action == "confirm_customer_order":
             QMessageBox.information(
                 self,
@@ -372,6 +564,13 @@ class MESMainWindow(QMainWindow):
 
     def _on_error(self, request_id: str, message: str) -> None:
         action = self._pending_actions.pop(request_id, "")
+        if action == "factory_reset":
+            self._factory_reset_pending = False
+            if self._snapshot is not None:
+                self.factory_reset_button.setEnabled(
+                    self._snapshot.get("engine_connection") == "Connected"
+                    and self._snapshot.get("engine_status") == "STOPPED"
+                )
         self._show_error(message)
         if action == "export_report":
             self._page(ReportsPage).export_failed(message)

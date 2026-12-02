@@ -8,11 +8,15 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
+from lampline.core.engine_host import ensure_engine_host, is_engine_host_available
 from lampline.core.engine_ipc import (
     EngineUnavailableError,
     MESProductionGateway,
     ProductionEngineClient,
 )
+from lampline.core.notifications import FactoryNotificationService
+from lampline.core.snapshot import build_demo_run_snapshot
+from lampline.core.settings import SimulationSettingsStore
 from lampline.mes import MESService
 from lampline.reporting import ReportFormat, ReportType
 from lampline.storage.database import DEFAULT_DATABASE_PATH, Database
@@ -130,6 +134,10 @@ class MESWorker(QObject):
                 result = mes.confirm_customer_order(str(values["customer_order_id"]))
             elif action == "cancel_customer_order":
                 result = mes.cancel_customer_order(str(values["customer_order_id"]))
+            elif action == "delete_demo_order":
+                result = mes.delete_demo_order(str(values["customer_order_id"]))
+            elif action == "clear_cancelled_demo_orders":
+                result = mes.clear_cancelled_demo_orders()
             elif action == "queue_confirmed_order":
                 order_id = str(values["customer_order_id"])
                 work_orders = mes.generate_work_orders(order_id)
@@ -221,6 +229,25 @@ class MESWorker(QObject):
                     str(values["completed_customer_order_id"]),
                     authorized=True,
                 )
+            elif action == "start_production":
+                client = ensure_engine_host(
+                    services.database.path, database=services.database
+                )
+                assert client is not None
+                result = client.start_production("MULTI_VARIANT")
+            elif action == "factory_reset":
+                result = services.engine_client.factory_reset(
+                    str(values.get("confirmation", "")),
+                    request_id=request_id,
+                )
+            elif action == "set_auto_demo_mode":
+                enabled = bool(values.get("enabled", True))
+                SimulationSettingsStore(services.database).set_demo_mode(enabled)
+                if is_engine_host_available(services.database):
+                    services.engine_client.set_auto_demo_mode(enabled)
+                result = {"auto_demo_mode": enabled}
+            elif action == "acknowledge_notifications":
+                result = FactoryNotificationService(services.database).acknowledge_all()
             else:
                 raise ValueError(f"Unknown MES action: {action}")
             self.action_completed.emit(request_id, action, result)
@@ -324,12 +351,36 @@ class MESWorker(QObject):
             statuses = [item.status.value for item in tracking]
             queue_by_id = {entry.work_order_id: entry for entry in queue}
             customer_by_id = {item["customer_id"]: item for item in customers}
-            prompts = mes.next_order_workflow.list_pending_confirmations()
+            settings = SimulationSettingsStore(services.database).get_settings()
+            prompts = (
+                ()
+                if settings.auto_demo_mode
+                else mes.next_order_workflow.list_pending_confirmations()
+            )
+            notifications = [
+                {
+                    "notification_id": item.notification_id,
+                    "dedup_key": item.dedup_key,
+                    "timestamp": item.timestamp.isoformat(),
+                    "event_type": item.event_type,
+                    "severity": item.severity.value,
+                    "message": item.message,
+                    "machine_id": item.machine_id,
+                    "order_id": item.order_id,
+                    "component_id": item.component_id,
+                    "acknowledged": item.acknowledged,
+                }
+                for item in FactoryNotificationService(services.database).list_notifications(
+                    limit=100
+                )
+            ]
             try:
-                engine_status = mes.engine.status.value
+                engine_snapshot = services.engine_client.get_snapshot()
+                engine_status = str(engine_snapshot.get("engine_status", "Unknown"))
                 engine_connection = "Connected"
                 engine_error = ""
             except EngineUnavailableError as error:
+                engine_snapshot = {}
                 engine_status = "UNAVAILABLE"
                 engine_connection = "Unavailable"
                 engine_error = str(error)
@@ -338,6 +389,15 @@ class MESWorker(QObject):
                     "engine_status": engine_status,
                     "engine_connection": engine_connection,
                     "engine_error": engine_error,
+                    "auto_demo_mode": settings.auto_demo_mode,
+                    "demo_run": engine_snapshot.get(
+                        "demo_run", build_demo_run_snapshot(services.database)
+                    ),
+                    "current_order": engine_snapshot.get("current_order"),
+                    "machines": engine_snapshot.get("machines", ()),
+                    "bins": engine_snapshot.get("bins", ()),
+                    "orders": engine_snapshot.get("orders", ()),
+                    "notifications": notifications,
                     "pending_release_requests": pending_release_requests,
                     "customer_orders": orders,
                     "customers": customers,

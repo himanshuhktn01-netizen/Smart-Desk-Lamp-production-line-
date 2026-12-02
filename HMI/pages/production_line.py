@@ -24,6 +24,9 @@ class ProductionLinePage(DataPage):
             "Orders are sourced from the production engine; this view does not create demand.",
             parent,
         )
+        self.production_summary_label = QLabel("No active production order.")
+        self.production_summary_label.setObjectName("section_heading")
+        self.content_layout.addWidget(self.production_summary_label)
         self.flow_panel = QFrame(self)
         self.flow_panel.setObjectName("flow_panel")
         flow_layout = QVBoxLayout(self.flow_panel)
@@ -139,6 +142,29 @@ class ProductionLinePage(DataPage):
             " · ".join(f"{component}: {level}" for component, level in bin_levels.items())
             or "No approved BIN stock"
         )
+        current_order = snapshot.get("current_order")
+        if isinstance(current_order, dict):
+            active_stage = next(
+                (
+                    f"{machine.get('machine_id')} · {machine.get('operation')}"
+                    for machine in machines.values()
+                    if str(machine.get("state", "")).upper() in {"RUNNING", "PAUSED"}
+                    and machine.get("operation")
+                ),
+                "Waiting for the next operation",
+            )
+            self.production_summary_label.setText(
+                f"CURRENT · {current_order.get('variant', 'Unknown')} · "
+                f"Customer order {current_order.get('customer_order_id', '—')} · "
+                f"Work order {current_order.get('work_order_id', '—')} · "
+                f"{current_order.get('actual_completed_quantity', 0)}/"
+                f"{current_order.get('planned_quantity', 0)} packaged · {active_stage}"
+            )
+        else:
+            self.production_summary_label.setText(
+                f"CURRENT · {snapshot.get('engine_status', 'Unknown')} · "
+                "No active production order"
+            )
         rows = [
             (
                 order.get("order_id"),

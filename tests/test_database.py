@@ -1,6 +1,8 @@
 """Unit tests for the SQLite persistence layer."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier
 
 import pytest
 
@@ -176,6 +178,25 @@ def test_database_reopen_persists_records(tmp_path):
 
     with Database(path) as reopened:
         assert reopened.get_production_item(item.item_id) == item
+
+
+def test_concurrent_database_initialization_migrates_once(tmp_path):
+    database_path = tmp_path / "concurrent-init.db"
+    start = Barrier(2)
+
+    def initialize_and_read_version():
+        start.wait(timeout=5)
+        database = Database(database_path, busy_timeout=10)
+        try:
+            with database.read_connection() as connection:
+                return connection.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            database.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        versions = tuple(executor.map(lambda _: initialize_and_read_version(), range(2)))
+
+    assert versions == (SCHEMA_VERSION, SCHEMA_VERSION)
 
 
 def test_timestamps_are_stored_as_utc(database):

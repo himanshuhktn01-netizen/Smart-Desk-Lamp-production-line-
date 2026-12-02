@@ -316,6 +316,7 @@ class MESService:
         notes: str = "",
         customer_order_id: Optional[str] = None,
         created_at: Optional[datetime] = None,
+        demo_run_id: Optional[str] = None,
     ) -> CustomerOrder:
         delivery = _aware(requested_delivery_at, "requested delivery date")
         created = _aware(created_at or self._clock(), "order creation date")
@@ -333,6 +334,8 @@ class MESService:
             raise ValueError(f"unknown customer priority: {priority}") from error
         if not isinstance(is_sample, bool):
             raise ValueError("is_sample must be boolean")
+        if demo_run_id is not None and not is_sample:
+            raise ValueError("only a demo order can belong to a demo production run")
 
         normalized: list[tuple[int, LampVariant, int]] = []
         seen: set[LampVariant] = set()
@@ -366,12 +369,37 @@ class MESService:
                 (customer_id,),
             ).fetchone() is None:
                 raise ValueError("unknown customer")
+            demo_order_number: Optional[int] = None
+            if demo_run_id is not None:
+                run = connection.execute(
+                    """
+                    SELECT profile, status, generated_order_count
+                    FROM demo_production_runs WHERE run_id = ?
+                    """,
+                    (demo_run_id,),
+                ).fetchone()
+                if run is None or run["status"] != "ACTIVE":
+                    raise ValueError("demo production run is not active")
+                if sum(quantity for _, _, quantity in normalized) not in (2, 3):
+                    raise ValueError(
+                        "automatic demo run orders must contain two or three lamps"
+                    )
+                if run["profile"] == "BASIC_ONLY" and any(
+                    variant is not LampVariant.BASIC for _, variant, _ in normalized
+                ):
+                    raise ValueError(
+                        "Basic-only demo runs can contain only Basic Lamp orders"
+                    )
+                if run["generated_order_count"] >= 10:
+                    raise ValueError("demo production run has reached its 10-order limit")
+                demo_order_number = int(run["generated_order_count"]) + 1
             connection.execute(
                 """
                 INSERT INTO mes_customer_orders
                     (customer_order_id, customer_id, created_at,
-                     requested_delivery_at, priority, status, is_sample, notes)
-                VALUES (?, ?, ?, ?, ?, 'DRAFT', ?, ?)
+                     requested_delivery_at, priority, status, is_sample, notes,
+                     demo_run_id, demo_order_number)
+                VALUES (?, ?, ?, ?, ?, 'DRAFT', ?, ?, ?, ?)
                 """,
                 (
                     identifier,
@@ -381,6 +409,8 @@ class MESService:
                     priority_value.value,
                     int(is_sample),
                     notes.strip(),
+                    demo_run_id,
+                    demo_order_number,
                 ),
             )
             connection.executemany(
@@ -402,6 +432,66 @@ class MESService:
                 created,
                 {"source": "customer_order_created"},
             )
+            if demo_run_id is not None and demo_order_number is not None:
+                connection.execute(
+                    """
+                    UPDATE demo_production_runs
+                    SET generated_order_count = ?, updated_at = ?
+                    WHERE run_id = ? AND status = 'ACTIVE'
+                    """,
+                    (demo_order_number, created.isoformat(), demo_run_id),
+                )
+                event_type = (
+                    "mes.demo_order_created"
+                    if demo_order_number == 1
+                    else "mes.next_demo_order_created"
+                )
+                connection.execute(
+                    """
+                    INSERT INTO factory_events (event_id, timestamp, event_type, details_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid4()),
+                        created.isoformat(),
+                        event_type,
+                        json.dumps(
+                            {
+                                "customer_order_id": identifier,
+                                "run_id": demo_run_id,
+                                "run_order_number": demo_order_number,
+                                "generated_order_count": demo_order_number,
+                                "order_limit": 10,
+                                "lamp_quantity": sum(
+                                    quantity for _, _, quantity in normalized
+                                ),
+                                "variants": [variant.value for _, variant, _ in normalized],
+                            },
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ),
+                    ),
+                )
+                if demo_order_number == 10:
+                    connection.execute(
+                        """
+                        INSERT INTO factory_events
+                            (event_id, timestamp, event_type, details_json)
+                        VALUES (?, ?, 'mes.demo_run_limit_reached', ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            created.isoformat(),
+                            json.dumps(
+                                {
+                                    "run_id": demo_run_id,
+                                    "generated_order_count": 10,
+                                    "order_limit": 10,
+                                },
+                                separators=(",", ":"),
+                            ),
+                        ),
+                    )
         return self.get_customer_order(identifier)
 
     def edit_customer_order(
@@ -761,6 +851,120 @@ class MESService:
                     "WHERE is_sample = 0 ORDER BY created_at, customer_order_id"
                 ).fetchall()
         return tuple(self.get_customer_order(row["customer_order_id"]) for row in rows)
+
+    def delete_demo_order(self, customer_order_id: str) -> str:
+        """Delete an unlinked draft or cancelled sample order, never production data."""
+
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT is_sample, status, demo_run_id FROM mes_customer_orders
+                WHERE customer_order_id = ?
+                """,
+                (customer_order_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown customer order")
+            if not row["is_sample"]:
+                raise PermissionError("genuine customer orders cannot be deleted")
+            if row["status"] not in ("DRAFT", "CANCELLED"):
+                raise ValueError("only draft or cancelled demo orders can be deleted")
+            if row["demo_run_id"] is not None:
+                raise ValueError("demo orders recorded in a production run cannot be deleted")
+            if self._demo_order_has_production_history(connection, customer_order_id):
+                raise ValueError(
+                    "demo order has linked work or production history and cannot be deleted"
+                )
+            deleted = connection.execute(
+                "DELETE FROM mes_customer_orders WHERE customer_order_id = ?",
+                (customer_order_id,),
+            )
+            if deleted.rowcount != 1:
+                raise RuntimeError("demo order was not deleted")
+        return customer_order_id
+
+    def clear_cancelled_demo_orders(self) -> tuple[str, ...]:
+        """Delete only cancelled demo orders with no work or production records."""
+
+        with self.database.transaction() as connection:
+            candidates = connection.execute(
+                """
+                SELECT customer_order_id FROM mes_customer_orders
+                WHERE is_sample = 1 AND status = 'CANCELLED'
+                ORDER BY created_at, customer_order_id
+                """
+            ).fetchall()
+            deleted: list[str] = []
+            for candidate in candidates:
+                customer_order_id = candidate["customer_order_id"]
+                if self._demo_order_has_production_history(
+                    connection, customer_order_id
+                ):
+                    continue
+                connection.execute(
+                    "DELETE FROM mes_customer_orders WHERE customer_order_id = ?",
+                    (customer_order_id,),
+                )
+                deleted.append(customer_order_id)
+        return tuple(deleted)
+
+    @staticmethod
+    def _demo_order_has_production_history(connection, customer_order_id: str) -> bool:
+        linked_records = (
+            (
+                "SELECT 1 FROM mes_customer_orders "
+                "WHERE customer_order_id = ? AND demo_run_id IS NOT NULL LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM mes_work_orders WHERE customer_order_id = ? LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM mes_production_queue AS queue "
+                "JOIN mes_work_orders AS work USING (work_order_id) "
+                "WHERE work.customer_order_id = ? LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM mes_engine_order_links "
+                "WHERE customer_order_id = ? LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM production_orders "
+                "WHERE json_extract(shipping_information_json, '$.customer_order_id') = ? "
+                "LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM engine_release_requests "
+                "WHERE json_extract(payload_json, '$.shipping_information.customer_order_id') = ? "
+                "LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM packaging_records "
+                "WHERE json_extract(shipping_information_json, '$.customer_order_id') = ? "
+                "LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM mes_product_genealogy "
+                "WHERE customer_order_id = ? LIMIT 1",
+                (customer_order_id,),
+            ),
+            (
+                "SELECT 1 FROM mes_next_order_workflows "
+                "WHERE completed_customer_order_id = ? "
+                   "OR next_customer_order_id = ? LIMIT 1",
+                (customer_order_id, customer_order_id),
+            ),
+        )
+        return any(
+            connection.execute(query, parameters).fetchone() is not None
+            for query, parameters in linked_records
+        )
 
     def generate_work_orders(
         self, customer_order_id: str

@@ -181,6 +181,12 @@ class CustomerOrdersPage(DataPage):
         self.queue_button = _action_button("Generate work orders & queue", "queue_confirmed_order", self)
         self.cancel_button = _action_button("Cancel order", "cancel_customer_order", self)
         self.sample_button = _action_button("Generate demo orders", "create_sample_orders", self)
+        self.delete_demo_button = _action_button(
+            "Delete selected demo order", "delete_demo_order", self
+        )
+        self.clear_cancelled_demos_button = _action_button(
+            "Clear cancelled demo orders", "clear_cancelled_demo_orders", self
+        )
         for button in (
             self.create_button,
             self.details_button,
@@ -189,6 +195,8 @@ class CustomerOrdersPage(DataPage):
             self.queue_button,
             self.cancel_button,
             self.sample_button,
+            self.delete_demo_button,
+            self.clear_cancelled_demos_button,
         ):
             bar.addWidget(button)
         bar.addStretch(1)
@@ -214,6 +222,8 @@ class CustomerOrdersPage(DataPage):
             self.queue_button,
             self.cancel_button,
             self.sample_button,
+            self.delete_demo_button,
+            self.clear_cancelled_demos_button,
         ):
             button.clicked.connect(self._activate_from_sender)
         self._selection_changed()
@@ -244,11 +254,18 @@ class CustomerOrdersPage(DataPage):
             self.table.item(row, 0).setData(Qt.ItemDataRole.UserRole, order.customer_order_id)
         _restore_row(self.table, previous)
         self._selection_changed()
+        self.clear_cancelled_demos_button.setEnabled(
+            any(order.is_sample and order.status.value == "Cancelled" for order in orders)
+        )
 
     def _activate(self, button: QPushButton) -> None:
         order_id = _table_row_id(self.table)
         action = str(button.property("mes_action"))
-        if action in {"open_order_form", "create_sample_orders"}:
+        if action in {
+            "open_order_form",
+            "create_sample_orders",
+            "clear_cancelled_demo_orders",
+        }:
             self.action_requested.emit(action, {})
         elif order_id is not None:
             self.action_requested.emit(action, {"customer_order_id": order_id})
@@ -275,6 +292,12 @@ class CustomerOrdersPage(DataPage):
         self.confirm_button.setEnabled(draft)
         self.queue_button.setEnabled(confirmed)
         self.cancel_button.setEnabled(row_status in {"Draft", "Confirmed"})
+        sample = (
+            self.table.item(self.table.currentRow(), 5).text() == "Sample/demo"
+            if order_id is not None and self.table is not None
+            else False
+        )
+        self.delete_demo_button.setEnabled(sample and row_status in {"Draft", "Cancelled"})
 
 
 class WorkOrdersPage(DataPage):

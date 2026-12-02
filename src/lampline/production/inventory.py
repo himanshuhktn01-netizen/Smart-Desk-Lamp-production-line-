@@ -235,8 +235,8 @@ class InventoryManager:
                 (capacity, component_type.value),
             )
 
-    def deposit(self, batch_id: str, component: ComponentType | str) -> None:
-        """Deposit a QC-approved batch into its matching BIN."""
+    def deposit(self, batch_id: str, component: ComponentType | str) -> ComponentBin:
+        """Deposit an approved batch and return the updated matching BIN."""
 
         component_type = self._component(component)
         timestamp = _utc_iso()
@@ -297,6 +297,7 @@ class InventoryManager:
                 """,
                 (batch_id, component_type.value, timestamp),
             )
+        return self.get_bin(component_type)
 
     def is_station_blocked(self, machine_id: str) -> bool:
         """Return whether the component BIN for this upstream station is full."""

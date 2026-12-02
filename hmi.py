@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from HMI.main_window import MainWindow
 from HMI.styles import apply_industrial_theme
-from HMI.workers import create_runtime_services
+from HMI.workers import create_shared_hmi_services
 from lampline.storage.database import DEFAULT_DATABASE_PATH
 
 
@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     application = QApplication(argv if argv is not None else sys.argv)
     application.setApplicationName("Smart Lamp Production Line HMI")
     apply_industrial_theme(application)
-    window = MainWindow(partial(create_runtime_services, DEFAULT_DATABASE_PATH))
+    window = MainWindow(partial(create_shared_hmi_services, DEFAULT_DATABASE_PATH))
     application.aboutToQuit.connect(window.shutdown)
     window.show()
     return application.exec()

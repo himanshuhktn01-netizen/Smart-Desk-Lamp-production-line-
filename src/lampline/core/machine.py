@@ -286,6 +286,11 @@ class MachineRuntime:
             raise ValueError(f"duplicate runtime job: {job.job_id}")
         self._jobs[job.job_id] = job
 
+    def clear_jobs(self) -> None:
+        """Discard in-memory jobs after the corresponding persistent reset commits."""
+
+        self._jobs.clear()
+
     def activate_available(self) -> tuple[RuntimeJob, ...]:
         """Start queued jobs until all configured capacity slots are occupied."""
 

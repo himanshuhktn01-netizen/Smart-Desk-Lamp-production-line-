@@ -820,3 +820,206 @@ def test_component_qc_rework_and_scrap_traceability(mes):
     assert tracking.reworked_quantity == 1
     assert tracking.scrapped_quantity == 1
     assert engine.get_order(engine_order_id) is not None
+
+
+def _create_demo_order(service, *, order_id, status="DRAFT"):
+    customer = service.create_customer(
+        f"Demo {order_id}",
+        {"email": f"{order_id}@example.test"},
+        customer_id=f"customer-{order_id}",
+        created_at=clock_at()(),
+    )
+    order = service.create_customer_order(
+        customer.customer_id,
+        clock_at(10)(),
+        [{"variant": LampVariant.BASIC, "quantity": 1}],
+        is_sample=True,
+        customer_order_id=order_id,
+        created_at=clock_at()(),
+    )
+    if status in {"CONFIRMED", "CANCELLED"}:
+        service.confirm_customer_order(order_id)
+    if status == "CANCELLED":
+        service.cancel_customer_order(order_id)
+    return order
+
+
+def test_delete_demo_order_removes_only_unlinked_demo_and_preserves_customer(mes):
+    database, _engine, service = mes
+    order = _create_demo_order(service, order_id="delete-demo")
+    genuine_customer = service.create_customer(
+        "Genuine customer",
+        {"email": "genuine@example.test"},
+        customer_id="genuine-customer",
+        created_at=clock_at()(),
+    )
+    genuine = service.create_customer_order(
+        genuine_customer.customer_id,
+        clock_at(10)(),
+        [{"variant": LampVariant.SMART, "quantity": 2}],
+        customer_order_id="genuine-order",
+        created_at=clock_at()(),
+    )
+
+    assert service.delete_demo_order(order.customer_order_id) == order.customer_order_id
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM mes_customer_orders WHERE customer_order_id = ?",
+            (order.customer_order_id,),
+        ).fetchone() is None
+        assert connection.execute(
+            "SELECT 1 FROM mes_customer_order_lines WHERE customer_order_id = ?",
+            (order.customer_order_id,),
+        ).fetchone() is None
+        assert connection.execute(
+            "SELECT 1 FROM mes_customers WHERE customer_id = ?",
+            (order.customer_id,),
+        ).fetchone() is not None
+    assert service.get_customer_order(genuine.customer_order_id) == genuine
+
+
+def test_demo_order_deletion_rejects_genuine_and_non_deletable_statuses(mes):
+    _database, _engine, service = mes
+    genuine_customer = service.create_customer(
+        "Not a demo",
+        {"email": "not-demo@example.test"},
+        customer_id="not-demo",
+        created_at=clock_at()(),
+    )
+    genuine = service.create_customer_order(
+        genuine_customer.customer_id,
+        clock_at(10)(),
+        [{"variant": LampVariant.BASIC, "quantity": 1}],
+        customer_order_id="not-demo-order",
+        created_at=clock_at()(),
+    )
+    confirmed_demo = _create_demo_order(
+        service, order_id="confirmed-demo", status="CONFIRMED"
+    )
+
+    with pytest.raises(PermissionError, match="genuine"):
+        service.delete_demo_order(genuine.customer_order_id)
+    with pytest.raises(ValueError, match="draft or cancelled"):
+        service.delete_demo_order(confirmed_demo.customer_order_id)
+
+
+def test_demo_order_deletion_rejects_linked_work_order_engine_and_packaging(mes):
+    database, engine, service = mes
+    work_order_demo = _create_demo_order(
+        service, order_id="demo-with-work-order", status="CONFIRMED"
+    )
+    (work_order,) = service.generate_work_orders(work_order_demo.customer_order_id)
+    service.cancel_customer_order(work_order_demo.customer_order_id)
+    with pytest.raises(ValueError, match="linked work or production history"):
+        service.delete_demo_order(work_order_demo.customer_order_id)
+
+    packaged_demo = _create_demo_order(service, order_id="demo-with-package")
+    (engine_order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={
+            "customer_order_id": packaged_demo.customer_order_id,
+            "work_order_id": "external-demo-work-order",
+        },
+    )
+    with database.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO finished_lamps (lamp_id, variant, assembled_at, status)
+            VALUES ('demo-lamp', 'Basic', ?, 'PACKAGED')
+            """,
+            (clock_at()().isoformat(),),
+        )
+        connection.execute(
+            """
+            INSERT INTO final_test_records
+                (test_id, lamp_id, variant, outcome, tested_at,
+                 defect_reason, criteria_json)
+            VALUES ('demo-test', 'demo-lamp', 'Basic', 'PASS', ?, '', '{}')
+            """,
+            (clock_at()().isoformat(),),
+        )
+        connection.execute(
+            """
+            INSERT INTO packaging_records
+                (package_id, lamp_id, final_test_id, variant, packaged_at,
+                 shipping_information_json)
+            VALUES ('demo-package', 'demo-lamp', 'demo-test', 'Basic', ?, ?)
+            """,
+            (
+                clock_at()().isoformat(),
+                '{"customer_order_id":"demo-with-package"}',
+            ),
+        )
+
+    assert engine.get_order(engine_order_id) is not None
+    assert work_order.customer_order_id == work_order_demo.customer_order_id
+    with pytest.raises(ValueError, match="linked work or production history"):
+        service.delete_demo_order(work_order_demo.customer_order_id)
+    with pytest.raises(ValueError, match="linked work or production history"):
+        service.delete_demo_order(packaged_demo.customer_order_id)
+
+
+def test_clear_cancelled_demo_orders_skips_genuine_and_linked_orders(mes):
+    _database, _engine, service = mes
+    eligible = _create_demo_order(
+        service, order_id="clear-eligible", status="CANCELLED"
+    )
+    linked = _create_demo_order(
+        service, order_id="clear-linked", status="CANCELLED"
+    )
+    # A cancelled order cannot generate work through the public service. Insert
+    # a real linked work-order row to model legacy data and ensure it is retained.
+    with service.database.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO mes_work_orders
+                (work_order_id, customer_order_id, variant, ordered_quantity,
+                 planned_quantity, actual_completed_quantity, created_at,
+                 start_at, completion_at, status, engine_order_ids_json)
+            VALUES ('legacy-linked-work', ?, 'Basic', 1, 0, 0, ?, NULL, NULL,
+                    'CANCELLED', '[]')
+            """,
+            (linked.customer_order_id, clock_at()().isoformat()),
+        )
+    draft = _create_demo_order(service, order_id="clear-draft")
+    genuine_customer = service.create_customer(
+        "Cancelled genuine",
+        {"email": "cancelled-genuine@example.test"},
+        customer_id="cancelled-genuine",
+        created_at=clock_at()(),
+    )
+    genuine = service.create_customer_order(
+        genuine_customer.customer_id,
+        clock_at(10)(),
+        [{"variant": LampVariant.BASIC, "quantity": 1}],
+        customer_order_id="cancelled-genuine-order",
+        created_at=clock_at()(),
+    )
+    service.confirm_customer_order(genuine.customer_order_id)
+    service.cancel_customer_order(genuine.customer_order_id)
+
+    deleted = service.clear_cancelled_demo_orders()
+    assert deleted == (eligible.customer_order_id,)
+    assert service.get_customer_order(linked.customer_order_id).status.value == "Cancelled"
+    assert service.get_customer_order(draft.customer_order_id).status.value == "Draft"
+    assert service.get_customer_order(genuine.customer_order_id).is_sample is False
+
+
+def test_demo_order_delete_rolls_back_on_database_failure(mes):
+    database, _engine, service = mes
+    order = _create_demo_order(service, order_id="rollback-demo")
+    with database.transaction() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_demo_order_delete
+            BEFORE DELETE ON mes_customer_orders
+            WHEN OLD.customer_order_id = 'rollback-demo'
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated delete failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="simulated delete failure"):
+        service.delete_demo_order(order.customer_order_id)
+    assert service.get_customer_order(order.customer_order_id) == order

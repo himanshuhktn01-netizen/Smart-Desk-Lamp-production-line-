@@ -86,11 +86,18 @@ class FinalAssembly:
             raise ValueError("assembly station is not configured")
         self._station = station
 
-    def assemble(self, variant: LampVariant | str) -> AssemblyRecord:
+    def assemble(
+        self,
+        variant: LampVariant | str,
+        *,
+        assembled_at: Optional[datetime] = None,
+    ) -> AssemblyRecord:
         """Create and persist a finished lamp using its configured material BOM."""
 
         lamp_variant = variant if isinstance(variant, LampVariant) else LampVariant(variant)
-        assembled_at = datetime.now(timezone.utc)
+        timestamp = assembled_at or datetime.now(timezone.utc)
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ValueError("assembly timestamp must be timezone-aware")
         assembly_id = str(uuid4())
         lamp_id = str(uuid4())
         bom_name = assembly_bom_name(lamp_variant)
@@ -112,7 +119,7 @@ class FinalAssembly:
                 INSERT INTO finished_lamps (lamp_id, variant, assembled_at, status)
                 VALUES (?, ?, ?, 'ASSEMBLED')
                 """,
-                (lamp_id, lamp_variant.value, assembled_at.isoformat()),
+                (lamp_id, lamp_variant.value, timestamp.isoformat()),
             )
             connection.execute(
                 """
@@ -124,7 +131,7 @@ class FinalAssembly:
                     assembly_id,
                     lamp_id,
                     self._station.machine_id,
-                    assembled_at.isoformat(),
+                    timestamp.isoformat(),
                     self._station.cycle_time_seconds,
                 ),
             )
@@ -171,7 +178,7 @@ class FinalAssembly:
             item_id=lamp_id,
             variant=lamp_variant,
             components=tuple(ComponentType),
-            created_at=assembled_at,
+            created_at=timestamp,
         )
         return AssemblyRecord(assembly_id, lamp, component_batches, steps)
 

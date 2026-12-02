@@ -119,6 +119,28 @@ class _EngineTCPServer(socketserver.ThreadingTCPServer):
                         response = self.server.owner._read_persisted_status()
                     elif operation == "release":
                         response = self.server.owner._dispatch_release(request)
+                    elif operation in {
+                        "start_production",
+                        "stop",
+                        "force_stop",
+                        "reset",
+                        "factory_reset",
+                        "pause",
+                        "resume",
+                        "pause_machine",
+                        "set_simulation_speed",
+                        "set_auto_demo_mode",
+                        "acknowledge_fault",
+                        "resolve_fault",
+                        "close_notification",
+                        "resume_after_resolution",
+                        "submit_component_inspection",
+                        "complete_component_rework",
+                        "submit_final_test_results",
+                        "resubmit_after_final_rework",
+                        "snapshot",
+                    }:
+                        response = self.server.owner._dispatch_control(request)
                     else:
                         raise ValueError("unknown production-engine IPC operation")
                 except Exception as error:
@@ -140,21 +162,34 @@ class _EngineTCPServer(socketserver.ThreadingTCPServer):
 
 
 class EngineControlServer(QObject):
-    """Serve status and marshal release requests onto the engine-owning thread."""
+    """Serve status and marshal release/control requests onto the engine-owning thread."""
 
     request_failed = Signal(str)
     release_requested = Signal(object, object)
+    control_requested = Signal(object, object)
 
-    def __init__(self, database: Database, engine: ProductionEngineInterface) -> None:
+    def __init__(
+        self,
+        database: Database,
+        engine: ProductionEngineInterface,
+        *,
+        coordinator: object | None = None,
+        reports_directory: str | Path = Path("reports"),
+    ) -> None:
         super().__init__()
         if engine.database is not database:
             raise ValueError("the control server and engine must share a database")
         self._database = database
         self._engine = engine
+        self._coordinator = coordinator
+        self._reports_directory = Path(reports_directory)
         self._token = uuid4().hex
         self._server: _EngineTCPServer | None = None
         self._server_thread: threading.Thread | None = None
+        self._factory_reset_lock = threading.Lock()
+        self._completed_factory_reset_requests: dict[str, dict[str, object]] = {}
         self.release_requested.connect(self._handle_release_on_engine_thread)
+        self.control_requested.connect(self._handle_control_on_engine_thread)
 
     def listen(self) -> None:
         """Publish an authenticated loopback endpoint for the MES client."""
@@ -235,6 +270,179 @@ class EngineControlServer(QObject):
             "status": row[0],
             "observed_at": row[1],
         }
+
+    def _dispatch_control(self, request: dict[str, object]) -> dict[str, object]:
+        future: Future[dict[str, object]] = Future()
+        self.control_requested.emit(request, future)
+        try:
+            return future.result(timeout=_ENGINE_DISPATCH_TIMEOUT_SECONDS)
+        except TimeoutError as error:
+            raise EngineUnavailableError(
+                "production engine is busy and did not acknowledge the control request"
+            ) from error
+
+    @Slot(object, object)
+    def _handle_control_on_engine_thread(
+        self, request: object, future: object
+    ) -> None:
+        if not isinstance(future, Future) or not isinstance(request, dict):
+            return
+        try:
+            response = self._execute_control(request)
+        except Exception as error:
+            self.request_failed.emit(str(error))
+            response = {"ok": False, "error": str(error)}
+        future.set_result(response)
+
+    def _execute_control(self, request: dict[str, object]) -> dict[str, object]:
+        operation = str(request.get("operation", ""))
+        engine = self._engine
+        if operation == "start_production":
+            if self._coordinator is not None:
+                result = self._coordinator.start_production(
+                    str(request.get("profile", "MULTI_VARIANT"))
+                )  # type: ignore[attr-defined]
+                return {"ok": True, **result}
+            engine.start()  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value}
+        if operation == "stop":
+            engine.stop()  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value}
+        if operation == "force_stop":
+            reason = str(request.get("reason", "operator force stop"))
+            interruptions = engine.force_stop(reason)  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value, "interrupted": len(interruptions)}
+        if operation == "reset":
+            engine.reset()  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value}
+        if operation == "factory_reset":
+            request_id = request.get("request_id")
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("factory reset request ID must be a non-empty string")
+            if len(request_id) > 255:
+                raise ValueError("factory reset request ID exceeds 255 characters")
+            if not self._factory_reset_lock.acquire(blocking=False):
+                raise RuntimeError("another factory reset request is already in progress")
+            try:
+                cached = self._completed_factory_reset_requests.get(request_id)
+                if cached is not None:
+                    return dict(cached)
+                from lampline.core.factory_reset import FactoryResetService
+
+                FactoryResetService(
+                    self._database,
+                    engine,  # type: ignore[arg-type]
+                    reports_directory=self._reports_directory,
+                ).reset(str(request.get("confirmation", "")))
+                response = {"ok": True, "status": engine.status.value}
+                self._completed_factory_reset_requests[request_id] = response
+                if len(self._completed_factory_reset_requests) > 128:
+                    oldest = next(iter(self._completed_factory_reset_requests))
+                    del self._completed_factory_reset_requests[oldest]
+                return response
+            finally:
+                self._factory_reset_lock.release()
+        if operation == "pause":
+            engine.hold()  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value}
+        if operation == "resume":
+            machine_id = request.get("machine_id")
+            engine.resume(None if machine_id is None else str(machine_id))  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value}
+        if operation == "pause_machine":
+            engine.pause_machine(str(request["machine_id"]))  # type: ignore[attr-defined]
+            return {"ok": True, "status": engine.status.value}
+        if operation == "set_simulation_speed":
+            speed = engine.set_simulation_speed(float(request["speed"]))  # type: ignore[attr-defined]
+            return {"ok": True, "speed": speed}
+        if operation == "set_auto_demo_mode":
+            from lampline.core.settings import SimulationSettingsStore
+
+            enabled = bool(request["enabled"])
+            SimulationSettingsStore(self._database).set_demo_mode(enabled)
+            engine.set_auto_demo_mode(enabled)  # type: ignore[attr-defined]
+            return {"ok": True, "auto_demo_mode": enabled}
+        if operation == "acknowledge_fault":
+            engine.fault_manager.acknowledge_fault(  # type: ignore[attr-defined]
+                str(request["fault_id"]), str(request["actor_id"])
+            )
+            return {"ok": True}
+        if operation == "resolve_fault":
+            engine.fault_manager.resolve_fault(  # type: ignore[attr-defined]
+                str(request["fault_id"]),
+                str(request["actor_id"]),
+                inspection_notes=str(request.get("inspection_notes", "")),
+                disposition=str(request.get("disposition", "")),
+            )
+            return {"ok": True}
+        if operation == "close_notification":
+            engine.fault_manager.close_notification(  # type: ignore[attr-defined]
+                str(request["fault_id"]), str(request["actor_id"])
+            )
+            return {"ok": True}
+        if operation == "resume_after_resolution":
+            engine.fault_manager.resume_after_resolution(  # type: ignore[attr-defined]
+                str(request["fault_id"]), str(request["actor_id"])
+            )
+            return {"ok": True}
+        if operation == "submit_component_inspection":
+            inspection = engine.submit_component_inspection(  # type: ignore[attr-defined]
+                str(request["batch_id"]),
+                str(request["outcome"]),
+                defect_description=str(request.get("defect_description", "")),
+                defect_reason=str(request.get("defect_reason", "")),
+                repairable=request.get("repairable"),
+            )
+            return {"ok": True, "inspection_id": inspection.inspection_id}
+        if operation == "complete_component_rework":
+            rework = engine.complete_component_rework(  # type: ignore[attr-defined]
+                str(request["batch_id"]),
+                str(request["repair_actions"]),
+            )
+            return {"ok": True, "rework_id": rework.rework_id}
+        if operation == "submit_final_test_results":
+            from lampline.core.settings import default_final_test_results
+            from lampline.production.final_testing import OperationTestResult
+
+            order_id = str(request["order_id"])
+            outcome = str(request["outcome"])
+            order = engine.get_order(order_id)  # type: ignore[attr-defined]
+            if order is None:
+                raise ValueError(f"unknown order: {order_id}")
+            raw_results = request.get("operation_results")
+            if isinstance(raw_results, dict):
+                op_results = {
+                    name: OperationTestResult(
+                        measured_values=dict(val.get("measured_values", {})),
+                        passed=bool(val.get("passed", outcome == "PASS")),
+                        defect_reason=str(val.get("defect_reason", "")),
+                    )
+                    for name, val in raw_results.items()
+                }
+            else:
+                op_results = default_final_test_results(order.variant)
+                if outcome != "PASS":
+                    first_key = next(iter(op_results))
+                    op_results[first_key] = OperationTestResult(
+                        measured_values=dict(op_results[first_key].measured_values),
+                        passed=False,
+                        defect_reason=str(request.get("defect_reason", "operator failed")),
+                    )
+            record = engine.submit_final_test_results(  # type: ignore[attr-defined]
+                order_id,
+                op_results,
+                outcome,
+                defect_reason=str(request.get("defect_reason", "")),
+            )
+            return {"ok": True, "test_id": record.test_id}
+        if operation == "resubmit_after_final_rework":
+            lamp_id = engine.resubmit_after_final_rework(str(request["order_id"]))  # type: ignore[attr-defined]
+            return {"ok": True, "lamp_id": lamp_id}
+        if operation == "snapshot":
+            from lampline.core.snapshot import build_engine_snapshot
+
+            return {"ok": True, "snapshot": build_engine_snapshot(self._database, engine)}
+        raise ValueError(f"unknown control operation: {operation}")
 
     def _dispatch_release(self, request: dict[str, object]) -> dict[str, object]:
         future: Future[dict[str, object]] = Future()
@@ -406,6 +614,74 @@ class ProductionEngineClient:
         if not isinstance(status, str):
             raise EngineUnavailableError("engine returned an invalid status response")
         return status
+
+    def send_control(
+        self,
+        operation: str,
+        *,
+        request_id: str | None = None,
+        **params: object,
+    ) -> dict[str, object]:
+        """Send an authenticated control operation to the authoritative engine."""
+
+        response = self._exchange(
+            {
+                "operation": operation,
+                "request_id": request_id or str(uuid4()),
+                **params,
+            }
+        )
+        if not response.get("ok"):
+            raise RuntimeError(str(response.get("error", f"{operation} failed")))
+        return response
+
+    def start_production(
+        self, profile: str = "MULTI_VARIANT"
+    ) -> dict[str, object]:
+        return self.send_control("start_production", profile=profile)
+
+    def stop(self) -> dict[str, object]:
+        return self.send_control("stop")
+
+    def force_stop(self, reason: str = "operator force stop") -> dict[str, object]:
+        return self.send_control("force_stop", reason=reason)
+
+    def reset(self) -> dict[str, object]:
+        return self.send_control("reset")
+
+    def factory_reset(
+        self,
+        confirmation: str,
+        *,
+        request_id: str | None = None,
+    ) -> dict[str, object]:
+        return self.send_control(
+            "factory_reset",
+            request_id=request_id,
+            confirmation=confirmation,
+        )
+
+    def pause(self) -> dict[str, object]:
+        return self.send_control("pause")
+
+    def resume(self, machine_id: str | None = None) -> dict[str, object]:
+        return self.send_control("resume", machine_id=machine_id)
+
+    def pause_machine(self, machine_id: str) -> dict[str, object]:
+        return self.send_control("pause_machine", machine_id=machine_id)
+
+    def set_simulation_speed(self, speed: float) -> dict[str, object]:
+        return self.send_control("set_simulation_speed", speed=float(speed))
+
+    def set_auto_demo_mode(self, enabled: bool) -> dict[str, object]:
+        return self.send_control("set_auto_demo_mode", enabled=bool(enabled))
+
+    def get_snapshot(self) -> dict[str, object]:
+        response = self.send_control("snapshot")
+        snapshot = response.get("snapshot")
+        if not isinstance(snapshot, dict):
+            raise EngineUnavailableError("engine returned an invalid snapshot")
+        return snapshot
 
     def request_production(
         self,

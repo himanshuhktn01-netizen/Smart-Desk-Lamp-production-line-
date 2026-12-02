@@ -15,13 +15,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QMetaObject, QObject, QThread, Qt, Signal, Slot
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+from HMI.main_window import MainWindow
 
 from HMI.mes.main_window import MESMainWindow
 from HMI.mes.workers import create_mes_runtime_services
-from HMI.workers import create_runtime_services
+from HMI.pages.production_line import ProductionLinePage
+from HMI.workers import create_runtime_services, create_shared_hmi_services
+from lampline.core.auto_production import AutoProductionCoordinator
 from lampline.core.engine import ProductionEngine
 from lampline.core.engine_ipc import (
+    EngineControlServer,
     EngineInstanceLock,
     EngineUnavailableError,
     MESProductionGateway,
@@ -40,34 +44,50 @@ class _AuthoritativeEngineWorker(QObject):
     failed = Signal(str)
     closed = Signal()
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(self, database_path: Path, *, start_with_job: bool = True) -> None:
         super().__init__()
         self.database_path = database_path
+        self.start_with_job = start_with_job
         self.runtime = None
 
     @Slot()
     def initialize(self) -> None:
         try:
-            runtime = create_runtime_services(self.database_path)
+            runtime = create_runtime_services(
+                self.database_path,
+                reports_directory=self.database_path.parent / "reports",
+            )
+            runtime.engine_control_server.close()
+            coordinator = AutoProductionCoordinator(
+                runtime.engine, MESService(runtime.database, runtime.engine)
+            )
+            runtime.engine_control_server = EngineControlServer(
+                runtime.database,
+                runtime.engine,
+                coordinator=coordinator,
+                reports_directory=self.database_path.parent / "reports",
+            )
+            runtime.engine_control_server.listen()
             runtime.engine.set_simulation_speed(1)
-            runtime.engine.inventory.set_bom_requirements(
-                assembly_bom_name(LampVariant.BASIC),
-                {"IPC test assembly material": 1},
-            )
-            runtime.engine.inventory.receive_material(
-                "IPC test assembly material", 10
-            )
-            runtime.engine.inventory.set_bom_requirements(
-                packaging_bom_name(LampVariant.BASIC),
-                {"IPC test packaging material": 1},
-            )
-            runtime.engine.inventory.receive_material(
-                "IPC test packaging material", 10
-            )
-            runtime.engine.request_production(
-                LampVariant.BASIC,
-                shipping_information={"source": "running-before-mes"},
-            )
+            if self.start_with_job:
+                runtime.engine.inventory.set_bom_requirements(
+                    assembly_bom_name(LampVariant.BASIC),
+                    {"IPC test assembly material": 1},
+                )
+                runtime.engine.inventory.receive_material(
+                    "IPC test assembly material", 10
+                )
+                runtime.engine.inventory.set_bom_requirements(
+                    packaging_bom_name(LampVariant.BASIC),
+                    {"IPC test packaging material": 1},
+                )
+                runtime.engine.inventory.receive_material(
+                    "IPC test packaging material", 10
+                )
+                runtime.engine.request_production(
+                    LampVariant.BASIC,
+                    shipping_information={"source": "running-before-mes"},
+                )
             runtime.engine.start()
             self.runtime = runtime
             self.ready.emit()
@@ -103,9 +123,16 @@ def wait_until(application: QApplication, predicate: Any, timeout: float = 6.0) 
     return bool(predicate())
 
 
-def start_authority(application: QApplication, database_path: Path):
+def start_authority(
+    application: QApplication,
+    database_path: Path,
+    *,
+    start_with_job: bool = True,
+):
     thread = QThread()
-    worker = _AuthoritativeEngineWorker(database_path)
+    worker = _AuthoritativeEngineWorker(
+        database_path, start_with_job=start_with_job
+    )
     state: dict[str, object] = {}
     worker.ready.connect(lambda: state.update(ready=True))
     worker.failed.connect(lambda message: state.update(error=message))
@@ -247,6 +274,188 @@ def test_database_lock_blocks_a_second_authoritative_engine(
     lock = EngineInstanceLock(database_path)
     lock.acquire()
     lock.release()
+
+
+def test_factory_reset_request_id_is_idempotent(application, tmp_path: Path) -> None:
+    database_path = tmp_path / "factory-reset-idempotency.db"
+    authority_thread, authority = start_authority(application, database_path)
+    try:
+        with Database(database_path) as database:
+            client = ProductionEngineClient(database)
+            client.force_stop("prepare idempotency test")
+            first = client.factory_reset(
+                "CLEAR ALL DATA", request_id="factory-reset-idempotency-1"
+            )
+            mes = MESService(
+                database,
+                MESProductionGateway(database, client),
+            )
+            customer = mes.create_customer(
+                "Survives duplicate reset", {"email": "duplicate@example.test"}
+            )
+            second = client.factory_reset(
+                "CLEAR ALL DATA", request_id="factory-reset-idempotency-1"
+            )
+            assert second == first
+            assert mes.get_customer(customer.customer_id).name == "Survives duplicate reset"
+    finally:
+        QMetaObject.invokeMethod(
+            authority, "shutdown", Qt.ConnectionType.QueuedConnection
+        )
+        assert wait_until(application, lambda: not authority_thread.isRunning())
+        authority_thread.wait()
+
+
+def test_factory_reset_from_both_hmis_and_mes_production_line_uses_authority(
+    application: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_path = tmp_path / "factory-reset-hmis.db"
+    authority_thread, authority = start_authority(
+        application, database_path, start_with_job=False
+    )
+    with Database(database_path) as database:
+        client = ProductionEngineClient(database)
+        with pytest.raises(RuntimeError, match="STOPPED"):
+            client.factory_reset("CLEAR ALL DATA")
+        client.force_stop("prepare factory reset UI test")
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        QInputDialog,
+        "getText",
+        lambda *args, **kwargs: ("CLEAR ALL DATA", True),
+    )
+    operator = MainWindow(partial(create_shared_hmi_services, database_path))
+    mes = MESMainWindow(partial(create_mes_runtime_services, database_path))
+    operator.show()
+    mes.show()
+    try:
+        assert wait_until(
+            application,
+            lambda: operator._last_snapshot is not None
+            and mes._snapshot is not None
+            and operator._last_snapshot["engine_status"] == "STOPPED"
+            and mes._snapshot["engine_status"] == "STOPPED",
+        )
+        line_page = next(
+            page for page in mes._pages if isinstance(page, ProductionLinePage)
+        )
+        assert set(line_page.component_cards) == {"M01", "M02", "M03", "M04"}
+        assert set(line_page.downstream_cards) == {"M05", "M06", "M07"}
+
+        operator.factory_reset_button.click()
+        assert wait_until(
+            application,
+            lambda: operator._last_snapshot is not None
+            and operator._last_snapshot["orders"] == []
+            and operator._last_snapshot["demo_run"] is None
+            and not operator._factory_reset_pending,
+        )
+        with Database(database_path) as database:
+            assert _read_scalar(
+                database_path, "SELECT COUNT(*) FROM production_orders"
+            ) == 0
+
+        with Database(database_path) as database:
+            gateway = MESProductionGateway(
+                database, ProductionEngineClient(database)
+            )
+            mes_service = MESService(database, gateway)
+            customer = mes_service.create_customer(
+                "Reset UI Customer", {"email": "reset-ui@example.test"}
+            )
+            order = mes_service.create_customer_order(
+                customer.customer_id,
+                datetime.now(timezone.utc) + timedelta(days=5),
+                [{"variant": "Smart", "quantity": 1}],
+            )
+            assert order.customer_order_id
+        assert wait_until(
+            application,
+            lambda: mes._snapshot is not None
+            and len(mes._snapshot["customer_orders"]) == 1,
+        )
+
+        mes.factory_reset_button.click()
+        assert wait_until(
+            application,
+            lambda: mes._snapshot is not None
+            and not mes._snapshot["customer_orders"]
+            and mes._snapshot["demo_run"] is None
+            and not mes._factory_reset_pending,
+        )
+        assert operator._last_snapshot["orders"] == []
+        with Database(database_path) as database:
+            assert _read_scalar(
+                database_path, "SELECT COUNT(*) FROM mes_customer_orders"
+            ) == 0
+            assert _read_scalar(
+                database_path, "SELECT COUNT(*) FROM demo_production_runs"
+            ) == 0
+
+        mes.start_production_button.click()
+        assert wait_until(
+            application,
+            lambda: mes._snapshot is not None
+            and mes._snapshot["engine_status"] == "RUNNING"
+            and isinstance(mes._snapshot.get("demo_run"), dict)
+            and mes._snapshot["demo_run"]["generated_order_count"] == 1,
+        ), (
+            f"error={mes.error_banner.text()!r}, pending={mes._pending_actions!r}, "
+            f"status={mes._snapshot.get('engine_status') if mes._snapshot else None}, "
+            f"run={mes._snapshot.get('demo_run') if mes._snapshot else None}, "
+            f"start_enabled={mes.start_production_button.isEnabled()}"
+        )
+        assert mes._snapshot["demo_run"]["profile"] == "MULTI_VARIANT"
+        assert len(mes._snapshot["bins"]) == 4
+        assert {item["machine_id"] for item in mes._snapshot["machines"]} == {
+            "M01",
+            "M02",
+            "M03",
+            "M04",
+            "M05",
+            "M06",
+            "M07",
+        }
+        mes.navigate_to(1)
+        assert "Basic" in line_page.production_summary_label.text()
+        assert "Customer order" in line_page.production_summary_label.text()
+        assert line_page.component_cards["M01"].name_label.text().startswith("M01")
+        machine_snapshot = next(
+            item for item in mes._snapshot["machines"] if item["machine_id"] == "M01"
+        )
+        assert line_page.component_cards["M01"].badge.text() == str(
+            machine_snapshot["state"]
+        ).replace("_", " ").title()
+        assert all(
+            str(item["component"]) in line_page.bin_detail.text()
+            for item in mes._snapshot["bins"]
+        )
+    finally:
+        with Database(database_path) as database:
+            client = ProductionEngineClient(database)
+            if client.get_status() != "STOPPED":
+                client.force_stop("factory reset UI test cleanup")
+        operator.close()
+        mes.close()
+        assert wait_until(application, lambda: not operator.worker_thread.isRunning())
+        assert wait_until(application, lambda: not mes.worker_thread.isRunning())
+        QMetaObject.invokeMethod(
+            authority, "shutdown", Qt.ConnectionType.QueuedConnection
+        )
+        assert wait_until(application, lambda: not authority_thread.isRunning())
+        authority_thread.wait()
 
 
 def test_release_request_migration_preserves_existing_orders(tmp_path: Path) -> None:
