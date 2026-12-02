@@ -1,0 +1,474 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: e10-production-alerts
+    folder: E10
+    interval: 1m
+    rules:
+      - uid: e10-active-machine-fault
+        title: Active machine fault
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -2m)
+                  |> filter(fn: (r) => r._measurement == "active_fault" and r._field == "severity")
+                  |> group(columns: ["machine_id", "fault_id"])
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: &greater_than_zero
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [A]}
+                  reducer: {type: last}
+                  type: query
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: classic_conditions
+        noDataState: OK
+        execErrState: Alerting
+        for: 30s
+        annotations:
+          summary: An active machine fault is recorded.
+          description: A current active_fault record was sampled. Idle and blocked machine states are not treated as faults.
+        labels: {severity: warning, subsystem: production}
+        notification_settings: &e10_notification_settings
+          receiver: e10-operator-placeholder
+          group_by: [alertname, machine_id]
+          group_wait: 30s
+          group_interval: 5m
+          repeat_interval: 4h
+
+      - uid: e10-emergency-fault
+        title: Emergency fault
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -2m)
+                  |> filter(fn: (r) => r._measurement == "active_fault" and r._field == "severity" and r._value == "Emergency")
+                  |> group(columns: ["machine_id", "fault_id"])
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *greater_than_zero
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: An active emergency fault is recorded.
+          description: Emergency severity is taken from the producer's active_fault severity field.
+        labels: {severity: critical, subsystem: production}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m01
+        title: Stale telemetry M01
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M01")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: &less_than_one
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [A]}
+                  reducer: {type: last}
+                  type: query
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: classic_conditions
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M01 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M01}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m02
+        title: Stale telemetry M02
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M02")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *less_than_one
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M02 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M02}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m03
+        title: Stale telemetry M03
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M03")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *less_than_one
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M03 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M03}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m04
+        title: Stale telemetry M04
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M04")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *less_than_one
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M04 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M04}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m05
+        title: Stale telemetry M05
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M05")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *less_than_one
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M05 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M05}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m06
+        title: Stale telemetry M06
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M06")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *less_than_one
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M06 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M06}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-stale-m07
+        title: Stale telemetry M07
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -${E10_TELEMETRY_STALE_SECONDS}s)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "machine_state" and r.machine_id == "M07")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *less_than_one
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: M07 has no fresh machine telemetry.
+          description: No machine_state sample arrived within the configured stale interval.
+        labels: {severity: warning, subsystem: telemetry, machine_id: M07}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-influx-query-error
+        title: InfluxDB query error
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -5m)
+                  |> filter(fn: (r) => r._measurement == "production_metrics" and r._field == "packaged_lamp_count")
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: &less_than_zero
+              conditions:
+                - evaluator: {params: [0], type: lt}
+                  operator: {type: and}
+                  query: {params: [A]}
+                  reducer: {type: last}
+                  type: query
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: classic_conditions
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: Grafana cannot query the E10 InfluxDB data source.
+          description: This rule alerts on datasource query execution errors; no telemetry is handled by the separate stale-machine rules.
+        labels: {severity: critical, subsystem: telemetry}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-full-component-bin
+        title: Approved component BIN full
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -2m)
+                  |> filter(fn: (r) => r._measurement == "approved_bin" and r._field == "available_capacity")
+                  |> group(columns: ["machine_id", "component"])
+                  |> last()
+                  |> filter(fn: (r) => r._value <= 0)
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *greater_than_zero
+        noDataState: OK
+        execErrState: Alerting
+        for: 30s
+        annotations:
+          summary: An approved component BIN has no available capacity.
+          description: The producer's available_capacity field is zero or less.
+        labels: {severity: warning, subsystem: inventory}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-low-inventory
+        title: Low inventory
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -5m)
+                  |> filter(fn: (r) => r._measurement == "inventory" and r._field == "quantity")
+                  |> group(columns: ["material"])
+                  |> last()
+                  |> filter(fn: (r) => r._value < float(v: ${E10_LOW_INVENTORY_THRESHOLD}))
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *greater_than_zero
+        noDataState: OK
+        execErrState: Alerting
+        for: 1m
+        annotations:
+          summary: A raw or purchased material is below its configured threshold.
+          description: Threshold is evaluated in the material's recorded quantity unit.
+        labels: {severity: warning, subsystem: inventory}
+        notification_settings: *e10_notification_settings
+
+      - uid: e10-excessive-downtime
+        title: Excessive recorded downtime
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: e10-influxdb
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              datasource: {type: influxdb, uid: e10-influxdb}
+              query: |-
+                from(bucket: v.defaultBucket)
+                  |> range(start: -5m)
+                  |> filter(fn: (r) => r._measurement == "machine_telemetry" and r._field == "interrupted_downtime_seconds")
+                  |> filter(fn: (r) => r._value >= float(v: ${E10_ALERT_DOWNTIME_SECONDS}))
+                  |> group(columns: ["machine_id"])
+                  |> count()
+              rawQuery: true
+              resultFormat: time_series
+              refId: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model: *greater_than_zero
+        noDataState: OK
+        execErrState: Alerting
+        for: 1m
+        annotations:
+          summary: Recorded interruption downtime exceeded its configured limit.
+          description: The threshold applies to persisted interrupted-job duration, not normal Idle or Waiting states.
+        labels: {severity: warning, subsystem: production}
+        notification_settings: *e10_notification_settings

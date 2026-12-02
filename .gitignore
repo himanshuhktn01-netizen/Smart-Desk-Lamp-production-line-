@@ -9,3 +9,15 @@ __pycache__/
 data/*
 logs/*
 reports/*
+
+# Local credentials
+.env
+
+# SQLite runtime files
+*.db-wal
+*.db-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Runtime locks
+*.lock

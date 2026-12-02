@@ -16,4 +16,20 @@ Variant-specific assembly and packaging BOMs, final-test criteria, and station o
 
 ## Operator HMI
 
-The HMI is launched with `python hmi.py`. It exposes Overview, Production Line, Machine Monitoring, Quality Control, Inventory & BINs, and Production History pages. Line controls and fault administration are routed through the worker-thread `ProductionEngine`.
+The HMI is launched with `python hmi.py`. It exposes Overview, Production Line, Machine Monitoring, Quality Control, Inventory & BINs, Production History, and read-only E10 Monitoring pages. Line controls and fault administration are routed through the worker-thread `ProductionEngine`.
+
+## E10 telemetry
+
+The optional E10 producer samples actual M01-M07 states and operations, machine
+job progress, packaged output, fault/interruption history, approved BIN levels,
+raw and purchased inventory, and persisted factory events. It reads from the
+existing authoritative engine and production database; it creates no second
+engine and cannot change machine state. Pending InfluxDB writes are stored in a
+separate durable SQLite outbox and retried after reconnecting. Grafana is included
+as a separately managed Docker service with six provisioned dashboards and
+configurable alerts. The HMI's E10 page displays connection and delivery health,
+pending records, last successful delivery, and current machine status. Product
+variant is not part of the current telemetry schema and cannot be used as a
+dashboard filter.
+
+See [e10_setup.md](e10_setup.md) for the monitoring setup and commands.

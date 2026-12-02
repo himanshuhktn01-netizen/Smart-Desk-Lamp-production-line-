@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QElapsedTimer, QObject, QThread, QTimer, Signal, Slot
 
+from e10.producer import TelemetryProducer
+from e10.telemetry import (
+    InfluxDBTelemetrySink,
+    PersistentTelemetryBuffer,
+    TelemetryConfig,
+    TelemetryDeliveryWorker,
+    TelemetryError,
+    TelemetryHealth,
+)
 from lampline.core.engine import EngineStatus, ProductionEngine
 from lampline.production.fault_manager import AuthorizationCheck, FaultManager
 from lampline.storage.database import DEFAULT_DATABASE_PATH, Database
@@ -21,6 +33,11 @@ class RuntimeServices:
     database: Database
     engine: ProductionEngine
     fault_manager: FaultManager
+    telemetry_producer: TelemetryProducer | None = None
+    telemetry_delivery_worker: TelemetryDeliveryWorker | None = None
+    telemetry_sample_interval_seconds: float = 5.0
+    telemetry_error: str | None = None
+    telemetry_health: TelemetryHealth = field(default_factory=TelemetryHealth)
 
 
 RuntimeFactory = Callable[[], RuntimeServices]
@@ -40,7 +57,40 @@ def create_runtime_services(
     except Exception:
         database.close()
         raise
-    return RuntimeServices(database, engine, fault_manager)
+    services = RuntimeServices(database, engine, fault_manager)
+    enabled_value = os.environ.get("E10_ENABLED", "false").strip().casefold()
+    if enabled_value not in {"true", "false"}:
+        services.telemetry_error = "E10_ENABLED must be set to 'true' or 'false'."
+    elif enabled_value == "true":
+        services.telemetry_health.set_enabled(True)
+        buffer: PersistentTelemetryBuffer | None = None
+        try:
+            config = TelemetryConfig.from_environment()
+            buffer = PersistentTelemetryBuffer(config.buffer_path)
+            services.telemetry_producer = TelemetryProducer(database, buffer)
+            services.telemetry_delivery_worker = TelemetryDeliveryWorker(
+                buffer,
+                InfluxDBTelemetrySink(config),
+                batch_size=config.batch_size,
+                retry_interval_seconds=config.retry_interval_seconds,
+                health=services.telemetry_health,
+            )
+            services.telemetry_sample_interval_seconds = (
+                config.sample_interval_seconds
+            )
+        except (OSError, sqlite3.Error, TelemetryError, ValueError) as error:
+            services.telemetry_producer = None
+            services.telemetry_delivery_worker = None
+            services.telemetry_error = str(error)
+            services.telemetry_health.record_error(str(error))
+            if buffer is not None:
+                try:
+                    buffer.close()
+                except (OSError, sqlite3.Error, TelemetryError) as close_error:
+                    services.telemetry_error += (
+                        f"; telemetry buffer cleanup failed: {close_error}"
+                    )
+    return services
 
 
 class HMIWorker(QObject):
@@ -64,6 +114,7 @@ class HMIWorker(QObject):
         self._timer: QTimer | None = None
         self._elapsed_timer: QElapsedTimer | None = None
         self._closed = False
+        self._next_telemetry_at = 0.0
 
     @Slot()
     def initialize(self) -> None:
@@ -71,6 +122,18 @@ class HMIWorker(QObject):
 
         try:
             self._services = self._runtime_factory()
+            if self._services.telemetry_error is not None:
+                self.error_occurred.emit(
+                    f"E10 telemetry is unavailable: {self._services.telemetry_error}"
+                )
+            if self._services.telemetry_delivery_worker is not None:
+                self._services.telemetry_delivery_worker.on_error = (
+                    lambda message: self.error_occurred.emit(
+                        "E10 telemetry delivery failed; records remain buffered: "
+                        + message
+                    )
+                )
+                self._services.telemetry_delivery_worker.start()
             self._timer = QTimer(self)
             self._timer.setInterval(self._interval_ms)
             self._timer.timeout.connect(self._on_tick)
@@ -147,6 +210,20 @@ class HMIWorker(QObject):
         if self._timer is not None:
             self._timer.stop()
         if self._services is not None:
+            delivery_worker = self._services.telemetry_delivery_worker
+            producer = self._services.telemetry_producer
+            if delivery_worker is not None:
+                try:
+                    delivery_worker.stop()
+                except TelemetryError as error:
+                    self.error_occurred.emit(f"E10 telemetry shutdown failed: {error}")
+            if producer is not None and (
+                delivery_worker is None or not delivery_worker.is_alive
+            ):
+                try:
+                    producer.close()
+                except (OSError, sqlite3.Error, TelemetryError) as error:
+                    self.error_occurred.emit(f"E10 telemetry buffer close failed: {error}")
             try:
                 self._services.database.close()
             except Exception as error:
@@ -169,9 +246,28 @@ class HMIWorker(QObject):
             status = services.engine.status
             if status in (EngineStatus.RUNNING, EngineStatus.STOPPING):
                 services.engine.advance(elapsed)
+            self._collect_telemetry_if_due(services)
             self._publish_snapshot()
         except Exception as error:
             self.error_occurred.emit(f"Production update failed: {error}")
+
+    def _collect_telemetry_if_due(self, services: RuntimeServices) -> None:
+        producer = services.telemetry_producer
+        if producer is None:
+            return
+        now = time.monotonic()
+        if now < self._next_telemetry_at:
+            return
+        self._next_telemetry_at = (
+            now + services.telemetry_sample_interval_seconds
+        )
+        try:
+            producer.collect(services.engine)
+        except (OSError, sqlite3.Error, TelemetryError, ValueError) as error:
+            services.telemetry_health.record_error(str(error))
+            self.error_occurred.emit(
+                f"E10 telemetry collection failed; production continues: {error}"
+            )
 
     def _publish_snapshot(self) -> None:
         services = self._services
@@ -403,7 +499,7 @@ class HMIWorker(QObject):
             lamp["shipping_information"] = json.loads(
                 lamp.pop("shipping_information_json")
             )
-        return {
+        snapshot = {
             "engine_status": engine.status.value,
             "simulation_time": engine.simulation_time_seconds,
             "output_count": engine.actual_output_count(),
@@ -429,3 +525,10 @@ class HMIWorker(QObject):
             "fault_history": fault_history,
             "active_fault_count": active_fault_count,
         }
+        pending_count = (
+            0
+            if services.telemetry_producer is None
+            else services.telemetry_producer.buffer.pending_count
+        )
+        snapshot["e10_health"] = services.telemetry_health.snapshot(pending_count)
+        return snapshot

@@ -152,14 +152,14 @@ def make_services(
     return RuntimeServices(database, engine, manager)
 
 
-def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any) -> None:
-    """The fault dialog remains separate from the six primary navigation pages."""
+def test_window_has_seven_navigable_pages(application: QApplication, tmp_path: Any) -> None:
+    """The fault dialog remains separate from the seven primary navigation pages."""
 
     window = MainWindow(lambda: make_services(str(tmp_path / "line.db")))
     window.show()
     assert wait_until(application, lambda: window._last_snapshot is not None)
-    assert len(window._pages) == len(PAGE_LABELS) == 6
-    assert window.stack.count() == 6
+    assert len(window._pages) == len(PAGE_LABELS) == 7
+    assert window.stack.count() == 7
     assert tuple(button.text() for button in window._nav_buttons) == PAGE_LABELS
 
     for index, button in enumerate(window._nav_buttons):
@@ -169,10 +169,74 @@ def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any
     window.fault_button.click()
     application.processEvents()
     assert window._fault_dialog is not None
-    assert window.stack.count() == 6
+    assert window.stack.count() == 7
     assert "not authenticated or configured" in window._fault_dialog.authorization_notice.text()
     window.close()
     assert not window.worker_thread.isRunning()
+
+
+def test_e10_monitoring_page_displays_read_only_health_and_opens_grafana(
+    application: QApplication,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The E10 page shows worker health without exposing production controls."""
+
+    from HMI.pages.e10_monitoring import E10MonitoringPage
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QPushButton
+
+    window = MainWindow(lambda: make_services(str(tmp_path / "e10-page.db")))
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    window.navigate_to(6)
+    page = window._pages[6]
+    assert isinstance(page, E10MonitoringPage)
+    page.update_snapshot(
+        {
+            "e10_health": {
+                "enabled": True,
+                "influx_status": "Connected",
+                "delivery_status": "Delivered",
+                "pending_buffer_count": 3,
+                "last_successful_at": "2026-12-01T10:00:00+00:00",
+                "recent_errors": (
+                    {"occurred_at": "10:01", "message": "temporary outage"},
+                ),
+            },
+            "machines": [
+                {
+                    "machine_id": "M01",
+                    "state": "Running",
+                    "operation": "drilling",
+                    "cycle_time_seconds": 40,
+                    "job": {"elapsed_seconds": 10, "order_id": "order-7"},
+                }
+            ],
+        }
+    )
+    assert page.enabled_label.text() == "Enabled"
+    assert page.influx_status_label.text() == "Connected"
+    assert page.delivery_status_label.text() == "Delivered"
+    assert page.pending_count_label.text() == "3"
+    assert page.last_success_label.text() == "2026-12-01T10:00:00+00:00"
+    assert page.recent_errors.toPlainText() == "10:01: temporary outage"
+    assert page.table is not None
+    assert page.table.item(0, 0).text() == "M01"
+    assert page.table.item(0, 4).text() == "25.0%"
+    assert [button.text() for button in page.findChildren(QPushButton)] == [
+        "Open Grafana"
+    ]
+
+    opened_urls: list[str] = []
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        lambda url: opened_urls.append(url.toString()) or True,
+    )
+    page.grafana_button.click()
+    assert opened_urls == ["http://localhost:3000"]
+    window.close()
 
 
 def test_default_service_factory_starts_with_engine_owned_fault_manager(

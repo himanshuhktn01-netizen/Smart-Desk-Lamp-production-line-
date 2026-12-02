@@ -1,0 +1,69 @@
+name: e10
+
+services:
+  influxdb:
+    container_name: influxdb
+    image: influxdb:2.7
+    ports:
+      - "8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_ADMIN_USER:?Set INFLUXDB_ADMIN_USER in .env}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_ADMIN_PASSWORD:?Set INFLUXDB_ADMIN_PASSWORD in .env}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUX_ORG:?Set INFLUX_ORG in .env}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET:?Set INFLUX_BUCKET in .env}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?Set INFLUX_TOKEN in .env}
+    volumes:
+      - influx-data:/var/lib/influxdb2
+    healthcheck:
+      test: ["CMD", "influx", "ping", "--host", "http://localhost:8086"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - e10-monitoring
+
+  grafana:
+    container_name: grafana
+    image: grafana/grafana:11.0.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?Set GRAFANA_ADMIN_USER in .env}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      INFLUX_ORG: ${INFLUX_ORG:?Set INFLUX_ORG in .env}
+      INFLUX_BUCKET: ${INFLUX_BUCKET:?Set INFLUX_BUCKET in .env}
+      INFLUX_TOKEN: ${INFLUX_TOKEN:?Set INFLUX_TOKEN in .env}
+      E10_ALERT_WEBHOOK_URL: ${E10_ALERT_WEBHOOK_URL:-https://replace-me.invalid/e10-alerts}
+      E10_TELEMETRY_STALE_SECONDS: ${E10_TELEMETRY_STALE_SECONDS:-120}
+      E10_LOW_INVENTORY_THRESHOLD: ${E10_LOW_INVENTORY_THRESHOLD:-1}
+      E10_ALERT_DOWNTIME_SECONDS: ${E10_ALERT_DOWNTIME_SECONDS:-300}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - e10-monitoring
+
+networks:
+  e10-monitoring:
+    external: true
+    name: e10_default
+
+volumes:
+  influx-data:
+    external: true
+    name: e10_influx-data
+  grafana-data:
+    external: true
+    name: e10_grafana-data

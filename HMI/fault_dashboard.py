@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 
 class FaultDashboardDialog(QDialog):
-    """Present fault history without displacing the six primary HMI pages."""
+    """Present fault history without displacing primary HMI navigation."""
 
     action_requested = Signal(str, object)
 

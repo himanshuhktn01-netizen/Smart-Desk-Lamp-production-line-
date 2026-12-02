@@ -10,7 +10,10 @@ A deterministic Python production-line simulation for manufacturing Basic, Smart
 - M05, M06, and M07 perform assembly, final testing, and packaging.
 - ProductionEngine owns machine state, scheduling, pacing, faults, and line controls.
 - SQLite persists orders, genealogy, inventory, testing, packaging, faults, and machine history.
-- The PySide6 HMI provides six operator pages and a separate fault dashboard.
+- The PySide6 HMI provides seven operator pages, including read-only E10 monitoring,
+  and a separate fault dashboard.
+- Optional E10 telemetry samples the authoritative engine and persists unsent points
+  locally before retrying delivery to InfluxDB. E10 does not control production.
 
 ## Setup
 
@@ -34,9 +37,23 @@ The application uses `data/lampline.db` by default.
 
 ```powershell
 python -m pytest
-python -m compileall -q src HMI hmi.py prod.py anim.py tests
+python -m compileall -q .
 ```
 
 ## Project scope
 
-This repository is the core production-line and operator-HMI implementation. MES, E10, and CMMS capabilities are separate extensions and are not implemented here.
+E10 telemetry collection, durable InfluxDB delivery, six provisioned Grafana
+dashboards, configurable Grafana alerts, and a read-only E10 Monitoring page in
+the operator HMI are implemented. The telemetry schema does not include product
+variant, so Grafana cannot filter by variant. MES and CMMS are not included in
+this branch.
+
+## E10 monitoring services
+
+See [docs/e10_setup.md](docs/e10_setup.md) for environment configuration,
+telemetry buffering, dashboard and alert descriptions, and Docker Compose
+commands. The E10 page reports local delivery health and links to Grafana.
+Docker is operated manually; opening or closing the HMI never starts or stops
+monitoring containers. Existing Docker resources must be migrated during an
+operator-controlled maintenance window; do not run Compose against the already
+running containers before following the preservation instructions.

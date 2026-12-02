@@ -1,0 +1,13 @@
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: e10-operator-placeholder
+    receivers:
+      - uid: e10-webhook-placeholder
+        type: webhook
+        disableResolveMessage: false
+        settings:
+          url: $E10_ALERT_WEBHOOK_URL
+          httpMethod: POST
+          maxAlerts: 0

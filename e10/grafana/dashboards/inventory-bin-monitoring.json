@@ -1,0 +1,79 @@
+{
+  "id": null,
+  "uid": "e10-inventory-bin-monitoring",
+  "title": "Inventory and BIN Monitoring",
+  "tags": ["E10", "inventory"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {"from": "now-24h", "to": "now"},
+  "timepicker": {"refresh_intervals": ["30s", "1m", "5m", "15m"]},
+  "templating": {
+    "list": [
+      {
+        "name": "machine",
+        "label": "Machine",
+        "type": "query",
+        "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"approved_bin\", start: -30d)",
+        "definition": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"approved_bin\", start: -30d)",
+        "refresh": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "options": []
+      },
+      {
+        "name": "component",
+        "label": "Component",
+        "type": "query",
+        "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"component\", predicate: (r) => r._measurement == \"approved_bin\", start: -30d)",
+        "definition": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"component\", predicate: (r) => r._measurement == \"approved_bin\", start: -30d)",
+        "refresh": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "options": []
+      }
+    ]
+  },
+  "annotations": {"list": []},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Approved component BIN levels",
+      "type": "table",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 9},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "table",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"approved_bin\" and (r._field == \"quantity\" or r._field == \"capacity\" or r._field == \"available_capacity\"))\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/ and r.component =~ /^${component:regex}$/)\n  |> group(columns: [\"machine_id\", \"component\", \"_field\"])\n  |> last()\n  |> group(columns: [\"machine_id\", \"component\"])\n  |> pivot(rowKey: [\"_time\", \"machine_id\", \"component\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "options": {"showHeader": true, "cellHeight": "sm"}
+    },
+    {
+      "id": 2,
+      "title": "Raw and purchased material quantity",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 9, "w": 24, "h": 9},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"inventory\" and r._field == \"quantity\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+        }
+      ],
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    }
+  ]
+}

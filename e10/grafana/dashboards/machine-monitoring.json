@@ -1,0 +1,82 @@
+{
+  "id": null,
+  "uid": "e10-machine-monitoring",
+  "title": "Machine Monitoring (M01–M07)",
+  "tags": ["E10", "machines"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {"from": "now-1h", "to": "now"},
+  "timepicker": {"refresh_intervals": ["10s", "30s", "1m", "5m"]},
+  "templating": {
+    "list": [
+      {
+        "name": "machine",
+        "label": "Machine",
+        "type": "query",
+        "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"machine_telemetry\", start: -30d)",
+        "definition": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"machine_telemetry\", start: -30d)",
+        "refresh": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "options": []
+      }
+    ]
+  },
+  "annotations": {"list": []},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Machine state, operation, progress and active job",
+      "type": "table",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 10},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "table",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and (r._field == \"machine_state\" or r._field == \"operation\" or r._field == \"order_id\" or r._field == \"job_status\" or r._field == \"operation_progress_percent\" or r._field == \"operation_elapsed_seconds\" or r._field == \"cycle_time_seconds\" or r._field == \"completed_job_count\" or r._field == \"active_fault_count\"))\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> group(columns: [\"machine_id\", \"_field\"])\n  |> last()\n  |> group(columns: [\"machine_id\"])\n  |> pivot(rowKey: [\"_time\", \"machine_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "options": {"showHeader": true, "cellHeight": "sm"}
+    },
+    {
+      "id": 2,
+      "title": "Operation progress (%)",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 10, "w": 16, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and r._field == \"operation_progress_percent\")\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "percent"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 3,
+      "title": "Recorded completed jobs",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 16, "y": 10, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and r._field == \"completed_job_count\")\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+        }
+      ],
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    }
+  ]
+}

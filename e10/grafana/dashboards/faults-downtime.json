@@ -1,0 +1,98 @@
+{
+  "id": null,
+  "uid": "e10-faults-downtime",
+  "title": "Faults and Downtime",
+  "tags": ["E10", "faults"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {"from": "now-24h", "to": "now"},
+  "timepicker": {"refresh_intervals": ["10s", "30s", "1m", "5m"]},
+  "templating": {
+    "list": [
+      {
+        "name": "machine",
+        "label": "Machine",
+        "type": "query",
+        "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"machine_telemetry\", start: -30d)",
+        "definition": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"machine_telemetry\", start: -30d)",
+        "refresh": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "options": []
+      }
+    ]
+  },
+  "annotations": {"list": []},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Current active fault records",
+      "type": "table",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 9},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "table",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"active_fault\" and (r._field == \"severity\" or r._field == \"code\" or r._field == \"description\" or r._field == \"acknowledged\" or r._field == \"operator_recovery_required\"))\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> group(columns: [\"machine_id\", \"fault_id\", \"_field\"])\n  |> last()\n  |> group(columns: [\"machine_id\", \"fault_id\"])\n  |> pivot(rowKey: [\"_time\", \"machine_id\", \"fault_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "options": {"showHeader": true, "cellHeight": "sm"}
+    },
+    {
+      "id": 2,
+      "title": "Recorded interrupted downtime (seconds)",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 9, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and r._field == \"interrupted_downtime_seconds\")\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 3,
+      "title": "Active fault count by machine",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 12, "y": 9, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and r._field == \"active_fault_count\")\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+        }
+      ],
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 4,
+      "title": "Recent persisted fault events",
+      "type": "table",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 17, "w": 24, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "table",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"factory_event\" and r._field == \"details_json\")\n  |> filter(fn: (r) => r.event_type =~ /^fault\\./)\n  |> keep(columns: [\"_time\", \"event_id\", \"event_type\", \"_value\"])\n  |> sort(columns: [\"_time\"], desc: true)"
+        }
+      ],
+      "options": {"showHeader": true, "cellHeight": "sm"}
+    }
+  ]
+}

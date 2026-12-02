@@ -1,0 +1,10 @@
+apiVersion: 1
+
+templates:
+  - orgId: 1
+    name: e10-notification-template
+    template: |
+      {{ define "e10.alert.title" }}E10: {{ .CommonLabels.alertname }}{{ end }}
+      {{ define "e10.alert.message" }}{{ .CommonAnnotations.summary }}
+      {{ .CommonAnnotations.description }}
+      Labels: {{ .CommonLabels }}{{ end }}

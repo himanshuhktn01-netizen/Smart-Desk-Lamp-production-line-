@@ -1,0 +1,98 @@
+{
+  "id": null,
+  "uid": "e10-telemetry-health",
+  "title": "E10 Telemetry Health",
+  "tags": ["E10", "telemetry-health"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {"from": "now-1h", "to": "now"},
+  "timepicker": {"refresh_intervals": ["10s", "30s", "1m", "5m"]},
+  "templating": {
+    "list": [
+      {
+        "name": "machine",
+        "label": "Machine",
+        "type": "query",
+        "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+        "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"machine_telemetry\", start: -30d)",
+        "definition": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"machine_id\", predicate: (r) => r._measurement == \"machine_telemetry\", start: -30d)",
+        "refresh": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "options": []
+      }
+    ]
+  },
+  "annotations": {"list": []},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Seconds since each machine's latest sample",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 0, "w": 14, "h": 9},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: -24h)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and r._field == \"machine_state\")\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> group(columns: [\"machine_id\"])\n  |> last()\n  |> map(fn: (r) => ({r with _time: now(), _value: float(v: uint(v: now()) - uint(v: r._time)) / 1000000000.0, _field: \"seconds_since_last_sample\"}))"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 2,
+      "title": "Production engine state",
+      "type": "table",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 14, "y": 0, "w": 10, "h": 9},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "table",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"production_metrics\" and (r._field == \"engine_state\" or r._field == \"simulation_time_seconds\"))\n  |> group(columns: [\"line\", \"_field\"])\n  |> last()\n  |> group(columns: [\"line\"])\n  |> pivot(rowKey: [\"_time\", \"line\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
+        }
+      ],
+      "options": {"showHeader": true, "cellHeight": "sm"}
+    },
+    {
+      "id": 3,
+      "title": "Persisted factory events per interval",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 0, "y": 9, "w": 14, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"factory_event\" and r._field == \"details_json\")\n  |> group(columns: [\"event_type\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: count, createEmpty: false)"
+        }
+      ],
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 4,
+      "title": "Machine telemetry samples",
+      "type": "timeseries",
+      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
+      "gridPos": {"x": 14, "y": 9, "w": 10, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and r._field == \"simulation_time_seconds\")\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> group(columns: [\"machine_id\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: count, createEmpty: false)"
+        }
+      ],
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    }
+  ]
+}

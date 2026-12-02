@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )  
 
 from HMI.fault_dashboard import FaultDashboardDialog
+from HMI.pages.e10_monitoring import E10MonitoringPage
 from HMI.pages.inventory_bins import InventoryBinsPage
 from HMI.pages.machine_monitor import MachineMonitorPage
 from HMI.pages.overview import OverviewPage
@@ -37,6 +38,7 @@ PAGE_LABELS = (
     "Quality Control",
     "Inventory & BINs",
     "Production History",
+    "E10 Monitoring",
 )
 
 
@@ -94,6 +96,7 @@ class MainWindow(QMainWindow):
             QualityControlPage,
             InventoryBinsPage,
             ProductionHistoryPage,
+            E10MonitoringPage,
         )
         for index, (label, constructor) in enumerate(zip(PAGE_LABELS, page_constructors)):
             button = QPushButton(label, sidebar)
@@ -194,7 +197,7 @@ class MainWindow(QMainWindow):
         apply_industrial_theme(self)
 
     def navigate_to(self, index: int) -> None:
-        """Switch between the six primary production views."""
+        """Switch between the primary production and monitoring views."""
 
         if not 0 <= index < len(self._pages):
             raise IndexError("unknown HMI page")
