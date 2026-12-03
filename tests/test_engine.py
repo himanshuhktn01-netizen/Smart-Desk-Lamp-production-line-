@@ -416,8 +416,12 @@ def test_graceful_stop_finishes_current_operation_and_force_stop_records_work(da
     interruptions = engine.force_stop("safety interlock")
     assert len(interruptions) == 4
     assert all(item.reason == "safety interlock" for item in interruptions)
-    assert engine.status is EngineStatus.STOPPED
+    assert engine.status is EngineStatus.RECOVERY_REQUIRED
     assert len(engine.interruptions(unresolved_only=True)) == 4
+    with pytest.raises(RuntimeError, match="recovery"):
+        engine.start()
+    with pytest.raises(RuntimeError, match="recovery"):
+        engine.reset()
     database.insert_fault(
         Fault(
             severity=FaultSeverity.WARNING,
@@ -427,16 +431,28 @@ def test_graceful_stop_finishes_current_operation_and_force_stop_records_work(da
         )
     )
     assert all(
-        engine.machine_state(machine_id) is MachineState.STOPPED
+        engine.machine_state(machine_id) is MachineState.BLOCKED_WAITING
         for machine_id in ("M01", "M02", "M03", "M04", "M05", "M06", "M07")
     )
 
+    for interruption in engine.interruptions(unresolved_only=True):
+        assert engine.resolve_interruption(
+            interruption.interruption_id,
+            approved=True,
+            operator_id="test-operator",
+            inspection_notes="Inspected the interrupted operation; safe to resume.",
+        )
+    assert engine.status is EngineStatus.RUNNING
+    engine.stop()
+    engine.advance(20)
+    assert engine.status is EngineStatus.STOPPED
     engine.reset()
     assert all(
         engine.machine_state(machine_id) is MachineState.IDLE
         for machine_id in ("M01", "M02", "M03", "M04", "M05", "M06", "M07")
     )
-    assert len(engine.interruptions(unresolved_only=True)) == 4
+    assert len(engine.interruptions(unresolved_only=True)) == 0
+    assert len(engine.interruptions()) == 4
     assert [fault.code for fault in database.list_faults()] == ["TEST-FAULT"]
     assert engine.get_order(order_id) is not None
 

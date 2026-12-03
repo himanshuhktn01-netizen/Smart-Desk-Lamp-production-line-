@@ -5,7 +5,7 @@ datasources:
     uid: e10-influxdb
     type: influxdb
     access: proxy
-    url: http://influxdb:8086
+    url: http://smartlamp-influxdb:8086
     isDefault: false
     editable: false
     version: 1

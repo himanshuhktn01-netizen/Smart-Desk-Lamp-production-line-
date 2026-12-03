@@ -5,7 +5,7 @@
   "tags": ["E10", "production"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 3,
   "refresh": "30s",
   "time": {"from": "now-6h", "to": "now"},
   "timepicker": {"refresh_intervals": ["10s", "30s", "1m", "5m"]},
@@ -93,22 +93,6 @@
       ],
       "fieldConfig": {"defaults": {"unit": "percent"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
-    },
-    {
-      "id": 5,
-      "title": "Current machine status",
-      "type": "table",
-      "datasource": {"type": "influxdb", "uid": "e10-influxdb"},
-      "gridPos": {"x": 12, "y": 5, "w": 12, "h": 8},
-      "targets": [
-        {
-          "refId": "A",
-          "rawQuery": true,
-          "resultFormat": "table",
-          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"machine_telemetry\" and (r._field == \"machine_state\" or r._field == \"operation\" or r._field == \"order_id\" or r._field == \"operation_progress_percent\" or r._field == \"active_fault_count\"))\n  |> filter(fn: (r) => r.machine_id =~ /^${machine:regex}$/)\n  |> group(columns: [\"machine_id\", \"_field\"])\n  |> last()\n  |> group(columns: [\"machine_id\"])\n  |> pivot(rowKey: [\"_time\", \"machine_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")"
-        }
-      ],
-      "options": {"showHeader": true, "cellHeight": "sm"}
     }
   ]
 }

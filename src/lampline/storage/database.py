@@ -27,7 +27,7 @@ from lampline.core.models import (
 
 
 SCHEMA_VERSION = 5
-DEFAULT_DATABASE_PATH = Path("data") / "lampline.db"
+DEFAULT_DATABASE_PATH = Path("data") / "e10-production.db"
 BUSY_TIMEOUT_SECONDS = 5.0
 
 _SCHEMA = (

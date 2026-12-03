@@ -12,6 +12,7 @@ from typing import Callable
 
 from PySide6.QtCore import QElapsedTimer, QObject, QThread, QTimer, Signal, Slot
 
+from HMI.demo_production import BasicLampDemoProduction
 from e10.producer import TelemetryProducer
 from e10.telemetry import (
     InfluxDBTelemetrySink,
@@ -20,6 +21,7 @@ from e10.telemetry import (
     TelemetryDeliveryWorker,
     TelemetryError,
     TelemetryHealth,
+    redact_telemetry_secrets,
 )
 from lampline.core.engine import EngineStatus, ProductionEngine
 from lampline.production.fault_manager import AuthorizationCheck, FaultManager
@@ -38,6 +40,7 @@ class RuntimeServices:
     telemetry_sample_interval_seconds: float = 5.0
     telemetry_error: str | None = None
     telemetry_health: TelemetryHealth = field(default_factory=TelemetryHealth)
+    demo_production: BasicLampDemoProduction | None = None
 
 
 RuntimeFactory = Callable[[], RuntimeServices]
@@ -57,7 +60,12 @@ def create_runtime_services(
     except Exception:
         database.close()
         raise
-    services = RuntimeServices(database, engine, fault_manager)
+    services = RuntimeServices(
+        database,
+        engine,
+        fault_manager,
+        demo_production=BasicLampDemoProduction(engine),
+    )
     enabled_value = os.environ.get("E10_ENABLED", "false").strip().casefold()
     if enabled_value not in {"true", "false"}:
         services.telemetry_error = "E10_ENABLED must be set to 'true' or 'false'."
@@ -81,14 +89,16 @@ def create_runtime_services(
         except (OSError, sqlite3.Error, TelemetryError, ValueError) as error:
             services.telemetry_producer = None
             services.telemetry_delivery_worker = None
-            services.telemetry_error = str(error)
-            services.telemetry_health.record_error(str(error))
+            message = redact_telemetry_secrets(str(error))
+            services.telemetry_error = message
+            services.telemetry_health.record_error(message)
             if buffer is not None:
                 try:
                     buffer.close()
                 except (OSError, sqlite3.Error, TelemetryError) as close_error:
                     services.telemetry_error += (
-                        f"; telemetry buffer cleanup failed: {close_error}"
+                        "; telemetry buffer cleanup failed: "
+                        + redact_telemetry_secrets(str(close_error))
                     )
     return services
 
@@ -142,7 +152,10 @@ class HMIWorker(QObject):
             self._elapsed_timer.start()
             self._publish_snapshot()
         except Exception as error:
-            self.error_occurred.emit(f"Unable to initialize production services: {error}")
+            self.error_occurred.emit(
+                "Unable to initialize production services: "
+                + redact_telemetry_secrets(str(error))
+            )
 
     @Slot()
     def refresh(self) -> None:
@@ -162,7 +175,10 @@ class HMIWorker(QObject):
         try:
             engine = services.engine
             if action == "start":
-                engine.start()
+                if services.demo_production is None:
+                    engine.start()
+                else:
+                    services.demo_production.start()
             elif action == "stop":
                 engine.stop()
             elif action == "force_stop":
@@ -192,12 +208,23 @@ class HMIWorker(QObject):
                 services.fault_manager.close_notification(*args)
             elif action == "resume_after_resolution":
                 services.fault_manager.resume_after_resolution(*args)
+            elif action == "resolve_interruption":
+                engine.resolve_interruption(
+                    args[0],
+                    approved=args[1],
+                    operator_id=args[2],
+                    inspection_notes=args[3],
+                    disposition="resume",
+                )
             else:
                 raise ValueError(f"Unknown HMI action: {action}")
             self.operation_completed.emit(action)
             self._publish_snapshot()
         except Exception as error:
-            self.error_occurred.emit(f"{action.replace('_', ' ').title()} failed: {error}")
+            self.error_occurred.emit(
+                f"{action.replace('_', ' ').title()} failed: "
+                + redact_telemetry_secrets(str(error))
+            )
 
     @Slot()
     def shutdown(self) -> None:
@@ -216,18 +243,26 @@ class HMIWorker(QObject):
                 try:
                     delivery_worker.stop()
                 except TelemetryError as error:
-                    self.error_occurred.emit(f"E10 telemetry shutdown failed: {error}")
+                    self.error_occurred.emit(
+                        "E10 telemetry shutdown failed: "
+                        + redact_telemetry_secrets(str(error))
+                    )
             if producer is not None and (
                 delivery_worker is None or not delivery_worker.is_alive
             ):
                 try:
                     producer.close()
                 except (OSError, sqlite3.Error, TelemetryError) as error:
-                    self.error_occurred.emit(f"E10 telemetry buffer close failed: {error}")
+                    self.error_occurred.emit(
+                        "E10 telemetry buffer close failed: "
+                        + redact_telemetry_secrets(str(error))
+                    )
             try:
                 self._services.database.close()
             except Exception as error:
-                self.error_occurred.emit(f"Database close failed: {error}")
+                self.error_occurred.emit(
+                    f"Database close failed: {redact_telemetry_secrets(str(error))}"
+                )
         self.closed.emit()
         thread = self.thread()
         if isinstance(thread, QThread):
@@ -246,10 +281,14 @@ class HMIWorker(QObject):
             status = services.engine.status
             if status in (EngineStatus.RUNNING, EngineStatus.STOPPING):
                 services.engine.advance(elapsed)
+            if services.demo_production is not None:
+                services.demo_production.tick()
             self._collect_telemetry_if_due(services)
             self._publish_snapshot()
         except Exception as error:
-            self.error_occurred.emit(f"Production update failed: {error}")
+            self.error_occurred.emit(
+                f"Production update failed: {redact_telemetry_secrets(str(error))}"
+            )
 
     def _collect_telemetry_if_due(self, services: RuntimeServices) -> None:
         producer = services.telemetry_producer
@@ -264,9 +303,10 @@ class HMIWorker(QObject):
         try:
             producer.collect(services.engine)
         except (OSError, sqlite3.Error, TelemetryError, ValueError) as error:
-            services.telemetry_health.record_error(str(error))
+            message = redact_telemetry_secrets(str(error))
+            services.telemetry_health.record_error(message)
             self.error_occurred.emit(
-                f"E10 telemetry collection failed; production continues: {error}"
+                "E10 telemetry collection failed; production continues: " + message
             )
 
     def _publish_snapshot(self) -> None:
@@ -276,7 +316,10 @@ class HMIWorker(QObject):
         try:
             self.snapshot_ready.emit(self._make_snapshot(services))
         except Exception as error:
-            self.error_occurred.emit(f"Unable to read production data: {error}")
+            self.error_occurred.emit(
+                "Unable to read production data: "
+                + redact_telemetry_secrets(str(error))
+            )
 
     @staticmethod
     def _make_snapshot(services: RuntimeServices) -> dict[str, object]:
@@ -379,7 +422,17 @@ class HMIWorker(QObject):
                            interruptions.total_elapsed_seconds,
                            interruptions.interrupted_at, interruptions.reason,
                            interruptions.resolved_at, interruptions.disposition,
-                           interruptions.inspection_notes
+                           interruptions.inspection_notes,
+                           (
+                               SELECT json_extract(audit.details_json, '$.operator_id')
+                               FROM factory_events AS audit
+                               WHERE audit.event_type =
+                                   'machine.interruption_recovery_approved'
+                                 AND json_extract(
+                                     audit.details_json, '$.interruption_id'
+                                 ) = interruptions.interruption_id
+                               ORDER BY audit.timestamp DESC LIMIT 1
+                           ) AS recovery_operator_id
                     FROM machine_interruption_records AS interruptions
                     ORDER BY interruptions.interrupted_at DESC LIMIT 200
                     """
@@ -495,6 +548,36 @@ class HMIWorker(QObject):
             for fault in faults
             for entry in services.fault_manager.list_history(fault.fault_id)
         )
+        recovery_items = [
+            {
+                "interruption_id": item.interruption_id,
+                "job_id": item.job_id,
+                "order_id": item.order_id,
+                "subject_id": item.subject_id,
+                "variant": item.variant.value,
+                "job_type": item.job_type.value,
+                "machine_id": item.machine_id,
+                "machine_name": item.machine_name,
+                "operation_index": item.operation_index,
+                "operation_name": item.operation_name,
+                "operation_elapsed_seconds": item.operation_elapsed_seconds,
+                "total_elapsed_seconds": item.total_elapsed_seconds,
+                "total_operations": item.total_operations,
+                "completed_operations": item.completed_operations,
+                "progress_percent": item.progress_percent,
+                "interrupted_at": item.interrupted_at.isoformat(),
+                "reason": item.reason,
+                "material_consumption": [
+                    {"material_name": material, "quantity": quantity}
+                    for material, quantity in item.material_consumption
+                ],
+                "component_genealogy": [
+                    {"component_type": component, "batch_id": batch_id}
+                    for component, batch_id in item.component_genealogy
+                ],
+            }
+            for item in engine.interruption_recovery_items()
+        ]
         for lamp in completed_lamps:
             lamp["shipping_information"] = json.loads(
                 lamp.pop("shipping_information_json")
@@ -521,9 +604,24 @@ class HMIWorker(QObject):
             "completed_lamps": completed_lamps,
             "genealogy": genealogy,
             "interruptions": interruptions,
+            "recovery_required": engine.status is EngineStatus.RECOVERY_REQUIRED,
+            "recovery_items": recovery_items,
             "faults": faults,
             "fault_history": fault_history,
             "active_fault_count": active_fault_count,
+            "demo_run": (
+                services.demo_production.snapshot()
+                if services.demo_production is not None
+                else {
+                    "run_id": None,
+                    "status": "NOT_STARTED",
+                    "order_count": 0,
+                    "completed_order_count": 0,
+                    "lamp_quantity": 0,
+                    "completed_lamp_count": 0,
+                    "orders": [],
+                }
+            ),
         }
         pending_count = (
             0

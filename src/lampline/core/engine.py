@@ -68,12 +68,13 @@ from lampline.storage.database import Database
 
 
 class EngineStatus(str, Enum):
-    """Persistent lifecycle state of the complete production line."""
+    """Observable lifecycle state of the complete production line."""
 
     STOPPED = "STOPPED"
     RUNNING = "RUNNING"
     STOPPING = "STOPPING"
     HELD = "HELD"
+    RECOVERY_REQUIRED = "RECOVERY REQUIRED"
 
 
 class ProductionOrderStatus(str, Enum):
@@ -165,6 +166,31 @@ class MachineInterruption:
     disposition: Optional[str]
     inspection_notes: str
     fault_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class InterruptionRecoverySnapshot:
+    """Operator-facing view of one unresolved non-fault interruption."""
+
+    interruption_id: str
+    job_id: str
+    order_id: str
+    subject_id: Optional[str]
+    variant: LampVariant
+    job_type: JobKind
+    machine_id: str
+    machine_name: str
+    operation_index: int
+    operation_name: str
+    operation_elapsed_seconds: float
+    total_elapsed_seconds: float
+    total_operations: int
+    completed_operations: tuple[str, ...]
+    progress_percent: float
+    interrupted_at: datetime
+    reason: str
+    material_consumption: tuple[tuple[str, float], ...]
+    component_genealogy: tuple[tuple[str, str], ...]
 
 
 def _utc_datetime(value: datetime) -> datetime:
@@ -299,9 +325,19 @@ class ProductionEngine:
                 "SELECT * FROM machine_runtime_jobs WHERE status = 'RUNNING' "
                 "ORDER BY created_at, job_id"
             ).fetchall()
-        unclean = bool(active_rows) or self._status in (
-            EngineStatus.RUNNING,
-            EngineStatus.STOPPING,
+            unresolved_count = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM machine_interruption_records
+                    WHERE resolved_at IS NULL AND fault_id IS NULL
+                    """
+                ).fetchone()[0]
+            )
+        unclean = (
+            bool(active_rows)
+            or self._status
+            in (EngineStatus.RUNNING, EngineStatus.STOPPING)
+            or unresolved_count > 0
         )
         if not unclean:
             return
@@ -321,6 +357,7 @@ class ProductionEngine:
                         else "Unknown operation"
                     )
                 )
+                interruption_id = str(uuid4())
                 connection.execute(
                     """
                     INSERT INTO machine_interruption_records
@@ -330,7 +367,7 @@ class ProductionEngine:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        str(uuid4()),
+                        interruption_id,
                         row["job_id"],
                         row["order_id"],
                         row["machine_id"],
@@ -348,6 +385,29 @@ class ProductionEngine:
                     "WHERE job_id = ?",
                     (now.isoformat(), row["job_id"]),
                 )
+                self._insert_event(
+                    connection,
+                    FactoryEvent(
+                        timestamp=now,
+                        event_type="machine.process_restart_interrupted",
+                        details={
+                            "interruption_id": interruption_id,
+                            "job_id": row["job_id"],
+                            "order_id": row["order_id"],
+                            "machine_id": row["machine_id"],
+                            "operation_name": operation_name,
+                            "reason": "engine restarted while work was active; inspection required",
+                        },
+                    ),
+                )
+            unresolved_count = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM machine_interruption_records
+                    WHERE resolved_at IS NULL AND fault_id IS NULL
+                    """
+                ).fetchone()[0]
+            )
             connection.execute(
                 """
                 UPDATE engine_runtime_state SET status = ?, updated_at = ?
@@ -355,11 +415,12 @@ class ProductionEngine:
                 """,
                 (EngineStatus.STOPPED.value, now.isoformat()),
             )
-        self._status = EngineStatus.STOPPED
-        for machine_id in self._runtimes:
-            target = self._fault_hold_state(machine_id) or MachineState.STOPPED
-            if self.state_manager.state(machine_id) is not target:
-                self._transition(machine_id, target, "unclean engine recovery")
+        self._status = (
+            EngineStatus.RECOVERY_REQUIRED
+            if unresolved_count
+            else EngineStatus.STOPPED
+        )
+        self._refresh_machine_states()
 
     def _load_runtime_jobs(self) -> None:
         terminal = (
@@ -377,42 +438,51 @@ class ProductionEngine:
                 terminal,
             ).fetchall()
         for row in rows:
-            station = self.configuration.station(row["machine_id"])
-            if station is None:
-                raise ValueError(f"runtime job refers to unknown machine {row['machine_id']}")
-            kind = JobKind(row["job_type"])
-            component_type = (
-                None
-                if row["component_type"] is None
-                else ComponentType(row["component_type"])
-            )
-            job = RuntimeJob(
-                job_id=row["job_id"],
-                order_id=row["order_id"],
-                machine_id=row["machine_id"],
-                kind=kind,
-                operations=station.operations,
-                component_type=component_type,
-                subject_id=row["subject_id"],
-                status=RuntimeJobStatus(row["status"]),
-                current_operation_index=row["operation_index"],
-                operation_elapsed_seconds=row["operation_elapsed_seconds"],
-                total_elapsed_seconds=row["total_elapsed_seconds"],
-                created_at=datetime.fromisoformat(row["created_at"]),
-            )
-            if kind is JobKind.COMPONENT and job.subject_id is not None:
-                if component_type is None:
-                    raise ValueError("persisted component job has no component type")
-                batch = ComponentBatch(
-                    component=component_type,
-                    machine_id=station.machine_id,
-                    operations=station.operations,
-                    batch_id=job.subject_id,
-                )
-                if job.total_elapsed_seconds:
-                    self._manufacturer.advance(batch, job.total_elapsed_seconds)
-                job.bind_component_batch(batch)
+            job = self._runtime_job_from_row(row)
             self._runtimes[row["machine_id"]].enqueue(job)
+
+    def _runtime_job_from_row(
+        self,
+        row: sqlite3.Row,
+        *,
+        status: Optional[RuntimeJobStatus] = None,
+    ) -> RuntimeJob:
+        station = self.configuration.station(row["machine_id"])
+        if station is None:
+            raise ValueError(f"runtime job refers to unknown machine {row['machine_id']}")
+        kind = JobKind(row["job_type"])
+        component_type = (
+            None
+            if row["component_type"] is None
+            else ComponentType(row["component_type"])
+        )
+        job = RuntimeJob(
+            job_id=row["job_id"],
+            order_id=row["order_id"],
+            machine_id=row["machine_id"],
+            kind=kind,
+            operations=station.operations,
+            component_type=component_type,
+            subject_id=row["subject_id"],
+            status=RuntimeJobStatus(row["status"]) if status is None else status,
+            current_operation_index=row["operation_index"],
+            operation_elapsed_seconds=row["operation_elapsed_seconds"],
+            total_elapsed_seconds=row["total_elapsed_seconds"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+        if kind is JobKind.COMPONENT and job.subject_id is not None:
+            if component_type is None:
+                raise ValueError("persisted component job has no component type")
+            batch = ComponentBatch(
+                component=component_type,
+                machine_id=station.machine_id,
+                operations=station.operations,
+                batch_id=job.subject_id,
+            )
+            if job.total_elapsed_seconds:
+                self._manufacturer.advance(batch, job.total_elapsed_seconds)
+            job.bind_component_batch(batch)
+        return job
 
     @property
     def status(self) -> EngineStatus:
@@ -454,6 +524,10 @@ class ProductionEngine:
     ) -> tuple[str, ...]:
         """Create explicit unit orders; no products are generated without demand."""
 
+        if self._status is EngineStatus.RECOVERY_REQUIRED:
+            raise RuntimeError(
+                "recovery required: inspect and resolve interrupted work before requesting production"
+            )
         try:
             lamp_variant = (
                 variant if isinstance(variant, LampVariant) else LampVariant(variant)
@@ -558,6 +632,10 @@ class ProductionEngine:
 
         if self._status is EngineStatus.RUNNING:
             return
+        if self._status is EngineStatus.RECOVERY_REQUIRED:
+            raise RuntimeError(
+                "recovery required: inspect and resolve interrupted work before starting production"
+            )
         if self._status is not EngineStatus.STOPPED:
             raise RuntimeError(f"cannot start production from {self._status.value}")
         self._machine_pause_requested.clear()
@@ -576,6 +654,8 @@ class ProductionEngine:
     def stop(self) -> None:
         """Request a graceful stop after every active machine's current operation."""
 
+        if self._status is EngineStatus.RECOVERY_REQUIRED:
+            raise RuntimeError("resolve interrupted work before stopping production")
         if self._status is EngineStatus.STOPPED:
             return
         if self._status is EngineStatus.HELD:
@@ -598,6 +678,8 @@ class ProductionEngine:
     def force_stop(self, reason: str = "operator force stop") -> tuple[MachineInterruption, ...]:
         """Interrupt active operations immediately and persist their work snapshots."""
 
+        if self._status is EngineStatus.RECOVERY_REQUIRED:
+            raise RuntimeError("resolve existing interrupted work before force stopping")
         if not reason.strip():
             raise ValueError("force-stop reason must not be empty")
         now = self._now()
@@ -650,9 +732,24 @@ class ProductionEngine:
                 interruptions.append(interruption)
                 job.status = RuntimeJobStatus.INTERRUPTED
             self._persist_jobs_on(connection, active, now)
-            self._status = EngineStatus.STOPPED
+            unresolved_count = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM machine_interruption_records
+                    WHERE resolved_at IS NULL AND fault_id IS NULL
+                    """
+                ).fetchone()[0]
+            )
+            self._status = (
+                EngineStatus.RECOVERY_REQUIRED
+                if unresolved_count
+                else EngineStatus.STOPPED
+            )
             self._persist_engine_state_on(connection, now)
         for machine_id in self._runtimes:
+            if self._status is EngineStatus.RECOVERY_REQUIRED:
+                self._refresh_machine_states()
+                break
             target = self._fault_hold_state(machine_id) or MachineState.STOPPED
             self._transition(machine_id, target, "force stop")
         return tuple(interruptions)
@@ -724,6 +821,8 @@ class ProductionEngine:
     def reset(self) -> None:
         """Reset operational state while preserving all production and fault history."""
 
+        if self._status is EngineStatus.RECOVERY_REQUIRED:
+            raise RuntimeError("recovery required before operational reset")
         if self._status is not EngineStatus.STOPPED:
             raise RuntimeError("production must be stopped before reset")
         self._machine_pause_requested.clear()
@@ -747,6 +846,8 @@ class ProductionEngine:
     def advance(self, real_elapsed_seconds: Real) -> float:
         """Advance deterministically; return simulated seconds actually elapsed."""
 
+        if self._status is EngineStatus.RECOVERY_REQUIRED:
+            return 0.0
         self._pacing.advance(real_elapsed_seconds, production_running=False)
         if self._status is EngineStatus.STOPPED:
             return 0.0
@@ -1406,6 +1507,294 @@ class ProductionEngine:
             for row in rows
         )
 
+    def interruption_recovery_items(
+        self,
+    ) -> tuple[InterruptionRecoverySnapshot, ...]:
+        """Return unresolved process-restart work with its recorded traceability."""
+
+        with self.database.read_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT interruptions.interruption_id, interruptions.job_id,
+                       interruptions.order_id, interruptions.machine_id,
+                       interruptions.subject_id, interruptions.operation_index,
+                       interruptions.operation_name,
+                       interruptions.operation_elapsed_seconds,
+                       interruptions.total_elapsed_seconds,
+                       interruptions.interrupted_at, interruptions.reason,
+                       jobs.job_type, jobs.status AS job_status,
+                       jobs.subject_id AS job_subject_id, orders.variant
+                FROM machine_interruption_records AS interruptions
+                JOIN machine_runtime_jobs AS jobs
+                    ON jobs.job_id = interruptions.job_id
+                JOIN production_orders AS orders
+                    ON orders.order_id = interruptions.order_id
+                WHERE interruptions.resolved_at IS NULL
+                  AND interruptions.fault_id IS NULL
+                ORDER BY interruptions.interrupted_at, interruptions.interruption_id
+                """
+            ).fetchall()
+            snapshots: list[InterruptionRecoverySnapshot] = []
+            for row in rows:
+                if row["job_status"] != RuntimeJobStatus.INTERRUPTED.value:
+                    raise RuntimeError(
+                        "unresolved interruption does not reference an interrupted job: "
+                        + row["job_id"]
+                    )
+                station = self.configuration.station(row["machine_id"])
+                if station is None:
+                    raise ValueError(
+                        f"interruption refers to unknown machine {row['machine_id']}"
+                    )
+                kind = JobKind(row["job_type"])
+                subject_id = row["job_subject_id"]
+                materials: tuple[tuple[str, float], ...] = ()
+                genealogy: tuple[tuple[str, str], ...] = ()
+                if subject_id is not None and kind is JobKind.ASSEMBLY:
+                    materials = tuple(
+                        (item["material_name"], item["quantity"])
+                        for item in connection.execute(
+                            """
+                            SELECT usage.material_name, usage.quantity
+                            FROM assembly_material_usage AS usage
+                            JOIN assembly_records AS assemblies
+                                ON assemblies.assembly_id = usage.assembly_id
+                            WHERE assemblies.lamp_id = ?
+                            ORDER BY usage.material_name
+                            """,
+                            (subject_id,),
+                        ).fetchall()
+                    )
+                    genealogy = tuple(
+                        (item["component_type"], item["component_batch_id"])
+                        for item in connection.execute(
+                            """
+                            SELECT component_type, component_batch_id
+                            FROM assembly_component_genealogy
+                            WHERE lamp_id = ?
+                            ORDER BY component_type
+                            """,
+                            (subject_id,),
+                        ).fetchall()
+                    )
+                elif subject_id is not None and kind is JobKind.PACKAGING:
+                    materials = tuple(
+                        (item["material_name"], item["quantity"])
+                        for item in connection.execute(
+                            """
+                            SELECT usage.material_name, usage.quantity
+                            FROM packaging_material_usage AS usage
+                            JOIN packaging_records AS packages
+                                ON packages.package_id = usage.package_id
+                            WHERE packages.lamp_id = ?
+                            ORDER BY usage.material_name
+                            """,
+                            (subject_id,),
+                        ).fetchall()
+                    )
+                total_operations = len(station.operations)
+                operation_index = row["operation_index"]
+                progress = min(
+                    100.0,
+                    row["total_elapsed_seconds"] / station.cycle_time_seconds * 100,
+                )
+                snapshots.append(
+                    InterruptionRecoverySnapshot(
+                        interruption_id=row["interruption_id"],
+                        job_id=row["job_id"],
+                        order_id=row["order_id"],
+                        subject_id=subject_id,
+                        variant=LampVariant(row["variant"]),
+                        job_type=kind,
+                        machine_id=row["machine_id"],
+                        machine_name=station.name,
+                        operation_index=operation_index,
+                        operation_name=row["operation_name"],
+                        operation_elapsed_seconds=row["operation_elapsed_seconds"],
+                        total_elapsed_seconds=row["total_elapsed_seconds"],
+                        total_operations=total_operations,
+                        completed_operations=tuple(
+                            operation.name
+                            for operation in station.operations[:operation_index]
+                        ),
+                        progress_percent=progress,
+                        interrupted_at=datetime.fromisoformat(
+                            row["interrupted_at"]
+                        ),
+                        reason=row["reason"],
+                        material_consumption=materials,
+                        component_genealogy=genealogy,
+                    )
+                )
+        return tuple(snapshots)
+
+    def resolve_interruption(
+        self,
+        interruption_id: str,
+        *,
+        approved: bool,
+        operator_id: str,
+        inspection_notes: str,
+        disposition: str = "resume",
+    ) -> bool:
+        """Record operator approval and requeue the same interrupted job once."""
+
+        if approved is not True:
+            raise ValueError("explicit operator approval is required")
+        if not isinstance(operator_id, str) or not operator_id.strip():
+            raise ValueError("operator ID must not be empty")
+        if not isinstance(inspection_notes, str) or not inspection_notes.strip():
+            raise ValueError("inspection notes must not be empty")
+        if disposition != "resume":
+            raise ValueError(
+                "scrap disposition is unsupported for interrupted machine work"
+            )
+        now = self._now()
+        with self.database.transaction() as connection:
+            interruption = connection.execute(
+                """
+                SELECT * FROM machine_interruption_records
+                WHERE interruption_id = ?
+                """,
+                (interruption_id,),
+            ).fetchone()
+            if interruption is None:
+                raise ValueError(f"unknown interruption: {interruption_id}")
+            if interruption["resolved_at"] is not None:
+                return False
+            if interruption["fault_id"] is not None:
+                raise ValueError(
+                    "fault-linked interruptions must use the fault recovery workflow"
+                )
+            job_row = connection.execute(
+                "SELECT * FROM machine_runtime_jobs WHERE job_id = ?",
+                (interruption["job_id"],),
+            ).fetchone()
+            if job_row is None:
+                raise RuntimeError("interrupted job no longer exists")
+            if job_row["status"] != RuntimeJobStatus.INTERRUPTED.value:
+                raise RuntimeError("interrupted job is no longer available to resume")
+            if (
+                job_row["order_id"] != interruption["order_id"]
+                or job_row["machine_id"] != interruption["machine_id"]
+                or job_row["subject_id"] != interruption["subject_id"]
+                or job_row["operation_index"] != interruption["operation_index"]
+                or job_row["operation_elapsed_seconds"]
+                != interruption["operation_elapsed_seconds"]
+                or job_row["total_elapsed_seconds"]
+                != interruption["total_elapsed_seconds"]
+            ):
+                raise RuntimeError("interrupted job progress conflicts with its snapshot")
+            other_interruption = connection.execute(
+                """
+                SELECT 1 FROM machine_interruption_records
+                WHERE job_id = ? AND resolved_at IS NULL AND fault_id IS NULL
+                  AND interruption_id != ?
+                LIMIT 1
+                """,
+                (job_row["job_id"], interruption_id),
+            ).fetchone()
+            if other_interruption is not None:
+                raise RuntimeError(
+                    "another unresolved interruption exists for this job"
+                )
+            existing_job = next(
+                (
+                    job
+                    for runtime in self._runtimes.values()
+                    for job in runtime.jobs
+                    if job.job_id == job_row["job_id"]
+                ),
+                None,
+            )
+            if existing_job is not None:
+                if (
+                    existing_job.status is not RuntimeJobStatus.INTERRUPTED
+                    or existing_job.current_operation_index
+                    != job_row["operation_index"]
+                    or existing_job.operation_elapsed_seconds
+                    != job_row["operation_elapsed_seconds"]
+                    or existing_job.total_elapsed_seconds
+                    != job_row["total_elapsed_seconds"]
+                ):
+                    raise RuntimeError("in-memory job progress conflicts with its record")
+                recovered_job = existing_job
+            else:
+                recovered_job = self._runtime_job_from_row(
+                    job_row, status=RuntimeJobStatus.QUEUED
+                )
+
+            connection.execute(
+                """
+                UPDATE machine_interruption_records
+                SET resolved_at = ?, disposition = ?, inspection_notes = ?
+                WHERE interruption_id = ? AND resolved_at IS NULL
+                """,
+                (
+                    now.isoformat(),
+                    disposition,
+                    inspection_notes.strip(),
+                    interruption_id,
+                ),
+            )
+            cursor = connection.execute(
+                """
+                UPDATE machine_runtime_jobs
+                SET status = ?, updated_at = ?
+                WHERE job_id = ? AND status = ?
+                """,
+                (
+                    RuntimeJobStatus.QUEUED.value,
+                    now.isoformat(),
+                    job_row["job_id"],
+                    RuntimeJobStatus.INTERRUPTED.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("interrupted job changed while recovery was approved")
+            remaining = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM machine_interruption_records
+                    WHERE resolved_at IS NULL AND fault_id IS NULL
+                    """
+                ).fetchone()[0]
+            )
+            next_status = (
+                EngineStatus.RECOVERY_REQUIRED if remaining else EngineStatus.RUNNING
+            )
+            self._persist_engine_state_on(connection, now, status=next_status)
+            self._insert_event(
+                connection,
+                FactoryEvent(
+                    timestamp=now,
+                    event_type="machine.interruption_recovery_approved",
+                    details={
+                        "interruption_id": interruption_id,
+                        "job_id": job_row["job_id"],
+                        "order_id": job_row["order_id"],
+                        "machine_id": job_row["machine_id"],
+                        "disposition": disposition,
+                        "operator_id": operator_id.strip(),
+                        "inspection_notes": inspection_notes.strip(),
+                        "fault_id": None,
+                        "recovery_required": bool(remaining),
+                    },
+                ),
+            )
+
+        recovered_job.status = RuntimeJobStatus.QUEUED
+        recovered_job.pause_after_operation = False
+        recovered_job.stop_after_operation = False
+        if existing_job is None:
+            self._runtimes[recovered_job.machine_id].enqueue(recovered_job)
+        self._status = next_status
+        if self._status is EngineStatus.RUNNING:
+            self._schedule_work(set())
+        else:
+            self._refresh_machine_states()
+        return True
+
     def _schedule_work(self, blocked_orders: set[str]) -> None:
         if self._status is not EngineStatus.RUNNING:
             return
@@ -1442,6 +1831,13 @@ class ProductionEngine:
                         "subject_id": job.subject_id,
                     },
                 )
+        for runtime in self._runtimes.values():
+            for job in runtime.jobs:
+                if (
+                    job.status is RuntimeJobStatus.RUNNING
+                    and job.is_complete
+                ):
+                    self._handle_completed_job(job)
         self._refresh_machine_states()
 
     def _schedule_component_jobs(self) -> None:
@@ -1683,9 +2079,40 @@ class ProductionEngine:
     def _create_downstream_job(
         self, order_id: str, kind: JobKind, machine_id: str, subject_id: str
     ) -> str:
-        job = self._create_runtime_job(
-            order_id, kind, machine_id, subject_id, status=RuntimeJobStatus.QUEUED
+        station = self.configuration.station(machine_id)
+        if station is None:
+            raise ValueError(f"unknown station: {machine_id}")
+        now = self._now()
+        job = RuntimeJob(
+            job_id=str(uuid4()),
+            order_id=order_id,
+            machine_id=machine_id,
+            kind=kind,
+            operations=station.operations,
+            subject_id=subject_id,
+            status=RuntimeJobStatus.QUEUED,
+            created_at=now,
         )
+        with self.database.transaction() as connection:
+            existing = connection.execute(
+                """
+                SELECT job_id FROM machine_runtime_jobs
+                WHERE order_id = ? AND job_type = ? AND machine_id = ?
+                  AND subject_id = ? AND status != ?
+                ORDER BY created_at, job_id LIMIT 1
+                """,
+                (
+                    order_id,
+                    kind.value,
+                    machine_id,
+                    subject_id,
+                    RuntimeJobStatus.SCRAPPED.value,
+                ),
+            ).fetchone()
+            if existing is not None:
+                return existing["job_id"]
+            self._insert_job(connection, job, now)
+        self._runtimes[machine_id].enqueue(job)
         return job.job_id
 
     def _create_runtime_job(
@@ -1870,6 +2297,9 @@ class ProductionEngine:
                 else:
                     target = fault_state
                     reason = "machine held for fault resolution and recovery"
+            elif self._status is EngineStatus.RECOVERY_REQUIRED:
+                target = MachineState.BLOCKED_WAITING
+                reason = "operator inspection and recovery required"
             elif self._status is EngineStatus.STOPPED:
                 target = MachineState.STOPPED
                 reason = "production stopped"
@@ -2010,8 +2440,15 @@ class ProductionEngine:
             self._persist_engine_state_on(connection, now)
 
     def _persist_engine_state_on(
-        self, connection: sqlite3.Connection, now: datetime
+        self,
+        connection: sqlite3.Connection,
+        now: datetime,
+        *,
+        status: Optional[EngineStatus] = None,
     ) -> None:
+        persisted_status = self._status if status is None else status
+        if persisted_status is EngineStatus.RECOVERY_REQUIRED:
+            persisted_status = EngineStatus.STOPPED
         connection.execute(
             """
             UPDATE engine_runtime_state
@@ -2020,7 +2457,7 @@ class ProductionEngine:
             WHERE singleton_id = 1
             """,
             (
-                self._status.value,
+                persisted_status.value,
                 self._pacing.simulation_time_seconds,
                 self._pacing.simulation_speed,
                 self._pacing.last_m05_release_seconds,

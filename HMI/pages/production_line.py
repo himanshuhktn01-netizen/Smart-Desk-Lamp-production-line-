@@ -21,9 +21,16 @@ class ProductionLinePage(DataPage):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
             "Production Line",
-            "Orders are sourced from the production engine; this view does not create demand.",
+            "Start creates or resumes a Basic Lamp demo run; machine execution and production records remain engine-owned.",
             parent,
         )
+        run_summary = QHBoxLayout()
+        self.demo_run_label = QLabel("Demo run: not started")
+        self.demo_progress_label = QLabel("Packaged lamps: 0")
+        run_summary.addWidget(self.demo_run_label)
+        run_summary.addStretch(1)
+        run_summary.addWidget(self.demo_progress_label)
+        self.content_layout.addLayout(run_summary)
         self.flow_panel = QFrame(self)
         self.flow_panel.setObjectName("flow_panel")
         flow_layout = QVBoxLayout(self.flow_panel)
@@ -149,6 +156,39 @@ class ProductionLinePage(DataPage):
             )
             for order in snapshot.get("orders", [])
         ]
+        demo_run = snapshot.get("demo_run")
+        if isinstance(demo_run, dict) and demo_run.get("run_id"):
+            self.demo_run_label.setText(
+                f"Demo run {demo_run['run_id']} · {demo_run.get('status', 'UNKNOWN')}"
+            )
+            self.demo_progress_label.setText(
+                f"Demo orders completed: {demo_run.get('completed_order_count', 0)}/"
+                f"{demo_run.get('order_count', 0)} · Packaged lamps: "
+                f"{demo_run.get('completed_lamp_count', 0)}/"
+                f"{demo_run.get('lamp_quantity', 0)}"
+            )
+            demo_orders = demo_run.get("orders", [])
+            if isinstance(demo_orders, list):
+                demo_rows = [
+                    (
+                        item.get("order_id"),
+                        item.get("variant"),
+                        f"{item.get('completed_quantity', 0)}/"
+                        f"{item.get('quantity', 0)}",
+                        item.get("status"),
+                    )
+                    for item in demo_orders
+                    if isinstance(item, dict)
+                ]
+                self.set_table(
+                    ("Demo order", "Variant", "Packaged / quantity", "Stage"),
+                    demo_rows,
+                    empty_text="No demo orders have been created.",
+                )
+                return
+        else:
+            self.demo_run_label.setText("Demo run: not started")
+            self.demo_progress_label.setText("Packaged lamps: 0")
         self.set_table(
             ("Order", "Variant", "Stage", "Requested", "Shipping"),
             rows,

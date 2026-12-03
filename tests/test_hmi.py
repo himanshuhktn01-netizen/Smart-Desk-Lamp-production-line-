@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -21,6 +24,88 @@ from HMI.workers import RuntimeServices, create_runtime_services
 from lampline.core.engine import ProductionEngine
 from lampline.core.models import LampVariant
 from lampline.storage.database import Database
+
+
+def test_hmi_loads_project_env_without_parent_variables_from_other_directory(
+    tmp_path: Any,
+) -> None:
+    """The launcher loads its own .env before importing E10 services."""
+
+    launch_root = tmp_path / "project"
+    working_directory = tmp_path / "other-directory"
+    launch_root.mkdir()
+    working_directory.mkdir()
+    launcher = launch_root / "hmi.py"
+    shutil.copyfile(os.path.join(os.path.dirname(__file__), "..", "hmi.py"), launcher)
+    buffer_path = tmp_path / "telemetry-outbox.db"
+    (launch_root / ".env").write_text(
+        "\n".join(
+            (
+                "E10_ENABLED=true",
+                "INFLUX_URL=http://127.0.0.1:8087",
+                "INFLUX_TOKEN=unit-test-token",
+                "INFLUX_ORG=unit-test-org",
+                "INFLUX_BUCKET=unit-test-bucket",
+                f"E10_BUFFER_PATH={buffer_path}",
+            )
+        ),
+        encoding="utf-8",
+    )
+    script = """
+import runpy
+import sys
+from pathlib import Path
+
+repository, entrypoint, database_path, expected_buffer = sys.argv[1:]
+sys.path[:0] = [repository, str(Path(repository) / "src")]
+runpy.run_path(entrypoint, run_name="hmi_env_test")
+
+from HMI.workers import create_runtime_services
+
+services = create_runtime_services(database_path)
+try:
+    assert services.telemetry_producer is not None
+    delivery = services.telemetry_delivery_worker
+    assert delivery is not None
+    config = delivery.sink.config
+    assert config.url == "http://127.0.0.1:8087"
+    assert config.token == "unit-test-token"
+    assert config.org == "unit-test-org"
+    assert config.bucket == "unit-test-bucket"
+    assert config.buffer_path == Path(expected_buffer)
+    assert services.telemetry_health.snapshot(0)["enabled"] is True
+finally:
+    if services.telemetry_delivery_worker is not None:
+        services.telemetry_delivery_worker.stop()
+    if services.telemetry_producer is not None:
+        services.telemetry_producer.close()
+    services.database.close()
+"""
+    child_env = os.environ.copy()
+    for key in tuple(child_env):
+        if key.startswith("E10_") or key.startswith("INFLUX_"):
+            child_env.pop(key)
+    repository = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            repository,
+            str(launcher),
+            str(tmp_path / "production.db"),
+            str(buffer_path),
+        ],
+        cwd=working_directory,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "unit-test-token" not in result.stdout + result.stderr
 
 
 class RecordingDatabase(Database):
@@ -152,14 +237,14 @@ def make_services(
     return RuntimeServices(database, engine, manager)
 
 
-def test_window_has_seven_navigable_pages(application: QApplication, tmp_path: Any) -> None:
-    """The fault dialog remains separate from the seven primary navigation pages."""
+def test_window_has_eight_navigable_pages(application: QApplication, tmp_path: Any) -> None:
+    """The fault dialog remains separate from the primary navigation pages."""
 
     window = MainWindow(lambda: make_services(str(tmp_path / "line.db")))
     window.show()
     assert wait_until(application, lambda: window._last_snapshot is not None)
-    assert len(window._pages) == len(PAGE_LABELS) == 7
-    assert window.stack.count() == 7
+    assert len(window._pages) == len(PAGE_LABELS) == 8
+    assert window.stack.count() == 8
     assert tuple(button.text() for button in window._nav_buttons) == PAGE_LABELS
 
     for index, button in enumerate(window._nav_buttons):
@@ -169,10 +254,61 @@ def test_window_has_seven_navigable_pages(application: QApplication, tmp_path: A
     window.fault_button.click()
     application.processEvents()
     assert window._fault_dialog is not None
-    assert window.stack.count() == 7
+    assert window.stack.count() == 8
     assert "not authenticated or configured" in window._fault_dialog.authorization_notice.text()
     window.close()
     assert not window.worker_thread.isRunning()
+
+
+def test_recovery_page_and_line_status_show_pending_operator_action(
+    application: QApplication, tmp_path: Any
+) -> None:
+    window = MainWindow(lambda: make_services(str(tmp_path / "recovery-page.db")))
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    snapshot = dict(window._last_snapshot)
+    snapshot.update(
+        {
+            "engine_status": "RECOVERY REQUIRED",
+            "recovery_required": True,
+            "recovery_items": [
+                {
+                    "interruption_id": "interruption-1",
+                    "job_id": "job-1",
+                    "order_id": "order-1",
+                    "subject_id": "lamp-1",
+                    "variant": "Basic",
+                    "job_type": "ASSEMBLY",
+                    "machine_id": "M05",
+                    "machine_name": "Final Assembly",
+                    "operation_index": 2,
+                    "operation_name": "head assembly",
+                    "operation_elapsed_seconds": 4.0,
+                    "total_elapsed_seconds": 28.0,
+                    "total_operations": 5,
+                    "completed_operations": ("Base assembly", "arm assembly"),
+                    "progress_percent": 40.0,
+                    "interrupted_at": "2025-01-01T00:00:00+00:00",
+                    "reason": "engine restarted while work was active; inspection required",
+                    "material_consumption": [
+                        {"material_name": "Assembly fastener", "quantity": 1.0}
+                    ],
+                    "component_genealogy": [
+                        {"component_type": "aluminium_base", "batch_id": "base-1"}
+                    ],
+                }
+            ],
+        }
+    )
+    window._on_snapshot(snapshot)
+    assert window.engine_status_label.text() == "RECOVERY REQUIRED"
+    assert not window.start_button.isEnabled()
+    page = window._pages[7]
+    assert page.status_label.text().startswith("RECOVERY REQUIRED")
+    assert page.table.rowCount() == 1
+    assert page.table.item(0, 0).text() == "M05 — Final Assembly"
+    assert page.table.cellWidget(0, 8).text() == "Inspect & Resume"
+    window.close()
 
 
 def test_e10_monitoring_page_displays_read_only_health_and_opens_grafana(
@@ -267,6 +403,50 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     assert "Cycle 40s" in monitor.cards[0].capacity_label.text()
     window.close()
     assert database_path.exists()
+    assert not window.worker_thread.isRunning()
+
+
+def test_hmi_start_creates_basic_demo_demand_and_graceful_stop_closes_cleanly(
+    application: QApplication,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The normal HMI starts a Basic-only run without manual order entry."""
+
+    monkeypatch.setenv("E10_ENABLED", "false")
+    window = MainWindow(partial(create_runtime_services, tmp_path / "demo-hmi.db"))
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+
+    window.start_button.click()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot is not None
+        and window._last_snapshot["engine_status"] == "RUNNING"
+        and window._last_snapshot["demo_run"]["order_count"] == 10,
+    )
+    assert len(window._last_snapshot["orders"]) == 25
+    assert {
+        order["variant"] for order in window._last_snapshot["orders"]
+    } == {LampVariant.BASIC.value}
+
+    window.navigate_to(1)
+    production_line = window._pages[1]
+    assert production_line.table is not None
+    assert wait_until(
+        application,
+        lambda: production_line.table is not None
+        and production_line.table.rowCount() == 10,
+    )
+    assert production_line.demo_progress_label.text().endswith("0/25")
+
+    window.stop_button.click()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot["engine_status"] == "STOPPED",
+        timeout=6.0,
+    )
+    window.close()
     assert not window.worker_thread.isRunning()
 
 

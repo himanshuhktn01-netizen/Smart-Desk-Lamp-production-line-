@@ -1,11 +1,10 @@
-name: e10
+name: smartlamp-e10
 
 services:
-  influxdb:
-    container_name: influxdb
+  smartlamp-influxdb:
     image: influxdb:2.7
     ports:
-      - "8086:8086"
+      - "8087:8086"
     environment:
       DOCKER_INFLUXDB_INIT_MODE: setup
       DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_ADMIN_USER:?Set INFLUXDB_ADMIN_USER in .env}
@@ -14,7 +13,7 @@ services:
       DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET:?Set INFLUX_BUCKET in .env}
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?Set INFLUX_TOKEN in .env}
     volumes:
-      - influx-data:/var/lib/influxdb2
+      - smartlamp_influx_data:/var/lib/influxdb2
     healthcheck:
       test: ["CMD", "influx", "ping", "--host", "http://localhost:8086"]
       interval: 10s
@@ -22,13 +21,12 @@ services:
       retries: 12
       start_period: 30s
     networks:
-      - e10-monitoring
+      - smartlamp-e10-network
 
-  grafana:
-    container_name: grafana
+  smartlamp-grafana:
     image: grafana/grafana:11.0.0
     ports:
-      - "3000:3000"
+      - "3001:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?Set GRAFANA_ADMIN_USER in .env}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
@@ -40,11 +38,11 @@ services:
       E10_LOW_INVENTORY_THRESHOLD: ${E10_LOW_INVENTORY_THRESHOLD:-1}
       E10_ALERT_DOWNTIME_SECONDS: ${E10_ALERT_DOWNTIME_SECONDS:-300}
     volumes:
-      - grafana-data:/var/lib/grafana
+      - smartlamp_grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
-      influxdb:
+      smartlamp-influxdb:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health >/dev/null || exit 1"]
@@ -53,17 +51,15 @@ services:
       retries: 10
       start_period: 30s
     networks:
-      - e10-monitoring
+      - smartlamp-e10-network
 
 networks:
-  e10-monitoring:
-    external: true
-    name: e10_default
+  smartlamp-e10-network:
+    name: smartlamp-e10-network
+    driver: bridge
 
 volumes:
-  influx-data:
-    external: true
-    name: e10_influx-data
-  grafana-data:
-    external: true
-    name: e10_grafana-data
+  smartlamp_influx_data:
+    name: smartlamp_influx_data
+  smartlamp_grafana_data:
+    name: smartlamp_grafana_data

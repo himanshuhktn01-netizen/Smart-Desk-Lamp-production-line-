@@ -26,6 +26,8 @@ class OverviewPage(DataPage):
         simulation_time = float(snapshot.get("simulation_time", 0.0))
         pacing = snapshot.get("pacing", {})
         pacing = pacing if isinstance(pacing, dict) else {}
+        demo_run = snapshot.get("demo_run", {})
+        demo_run = demo_run if isinstance(demo_run, dict) else {}
         simulated_hours = simulation_time / 3600
         actual_rate = output_count / simulated_hours if simulated_hours > 0 else 0.0
         self.set_table(
@@ -34,6 +36,15 @@ class OverviewPage(DataPage):
                 ("Production state", snapshot.get("engine_status", "Unavailable")),
                 ("Packaged lamps (database)", output_count),
                 ("Production orders", len(snapshot.get("orders", []))),
+                (
+                    "Basic demo run",
+                    demo_run.get("run_id") or "Not started",
+                ),
+                (
+                    "Demo packaged lamps",
+                    f"{demo_run.get('completed_lamp_count', 0)}/"
+                    f"{demo_run.get('lamp_quantity', 0)}",
+                ),
                 ("Machines reporting", len(snapshot.get("machines", []))),
                 ("Open faults", snapshot.get("active_fault_count", 0)),
                 ("Simulation time (s)", f"{simulation_time:.1f}"),

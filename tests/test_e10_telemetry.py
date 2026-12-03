@@ -79,10 +79,22 @@ def test_producer_collects_all_machines_operations_inventory_and_events(
         ]
         machine_ids = {point.tags["machine_id"] for point in machines}
         assert machine_ids == {f"M{index:02d}" for index in range(1, 8)}
+        assert all(point.tags["line"] == "main" for point in machines)
         assert all(point.timestamp.tzinfo is not None for point in machines)
         m01 = next(point for point in machines if point.tags["machine_id"] == "M01")
         assert m01.fields["operation"]
-        assert m01.fields["operation_progress_percent"] > 0
+        job = next(
+            job
+            for job in engine.machine_jobs("M01")
+            if job.status.value == "RUNNING"
+        )
+        operation_duration = engine.configuration.station("M01").operations[
+            job.current_operation_index
+        ].duration_seconds
+        assert m01.fields["operation_progress_percent"] == pytest.approx(
+            job.operation_elapsed_seconds / operation_duration * 100
+        )
+        assert m01.fields["operation_cycle_seconds"] == operation_duration
         assert m01.fields["cycle_time_seconds"] > 0
         assert m01.fields["completed_job_count"] == 0
         assert m01.fields["active_fault_count"] == 1
@@ -114,6 +126,51 @@ def test_producer_collects_all_machines_operations_inventory_and_events(
         )
         assert m01_after_interruption.fields["interrupted_downtime_seconds"] > 0
         producer.close()
+
+
+def test_worker_samples_all_seven_idle_machines_periodically(
+    tmp_path, monkeypatch
+) -> None:
+    with Database(tmp_path / "line.db") as database:
+        engine = ProductionEngine(database)
+        buffer = PersistentTelemetryBuffer(tmp_path / "outbox.db")
+        producer = TelemetryProducer(database, buffer)
+        services = RuntimeServices(
+            database,
+            engine,
+            engine.fault_manager,
+            telemetry_producer=producer,
+            telemetry_sample_interval_seconds=5,
+        )
+        worker = HMIWorker(lambda: services)
+        worker._services = services
+        ticks = iter((10.0, 16.0))
+        monkeypatch.setattr("HMI.workers.time.monotonic", lambda: next(ticks))
+        try:
+            worker._on_tick()
+            worker._on_tick()
+
+            machine_points = [
+                record.point
+                for record in buffer.pending_batch(1000)
+                if record.point.measurement == "machine_telemetry"
+            ]
+            expected_ids = {f"M{index:02d}" for index in range(1, 8)}
+            assert len(machine_points) == 14
+            assert {
+                point.tags["machine_id"] for point in machine_points
+            } == expected_ids
+            assert all(point.tags["line"] == "main" for point in machine_points)
+            assert all(
+                point.fields["machine_state"]
+                == engine.machine_state(point.tags["machine_id"]).value
+                for point in machine_points
+            )
+            assert all(point.fields["engine_state"] == "STOPPED" for point in machine_points)
+            assert engine.status is EngineStatus.STOPPED
+            assert not engine.list_orders()
+        finally:
+            producer.close()
 
 
 def test_event_cursor_prevents_duplicate_factory_event_enqueues(tmp_path) -> None:
@@ -232,6 +289,53 @@ def test_influx_connection_failure_is_explicit_and_closes_client() -> None:
     with pytest.raises(TelemetryDeliveryError, match="ping returned unavailable"):
         sink.validate_connection()
     assert clients[0].closed
+
+
+def test_telemetry_error_messages_redact_secret_environment_values(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    token = "test-token-that-must-not-leak"
+    monkeypatch.setenv("INFLUX_TOKEN", token)
+    monkeypatch.setenv("GRAFANA_ADMIN_PASSWORD", "test-password-that-must-not-leak")
+    influx_url = "https://user:password@influx.example.invalid"
+    monkeypatch.setenv("INFLUX_URL", influx_url)
+    messages: list[str] = []
+
+    class Sink:
+        def write_batch(self, _points) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    buffer = PersistentTelemetryBuffer(tmp_path / "outbox.db")
+    worker = TelemetryDeliveryWorker(
+        buffer,
+        Sink(),
+        on_error=messages.append,
+    )
+    try:
+        worker._report_error(
+            TelemetryDeliveryError(
+                f"request failed with token {token} and password "
+                "test-password-that-must-not-leak at "
+                "https://user:password@influx.example.invalid"
+            )
+        )
+        reported = messages[0]
+        health_error = worker.health.snapshot(0)["recent_errors"][0]["message"]
+    finally:
+        buffer.close()
+
+    assert token not in caplog.text
+    assert "test-password-that-must-not-leak" not in caplog.text
+    assert influx_url not in caplog.text
+    assert token not in reported
+    assert "test-password-that-must-not-leak" not in reported
+    assert influx_url not in reported
+    assert token not in health_error
+    assert "test-password-that-must-not-leak" not in health_error
+    assert influx_url not in health_error
 
 
 def test_influx_sink_reconnects_and_retries_the_same_batch() -> None:
@@ -367,6 +471,47 @@ def test_operator_runtime_enables_optional_telemetry_without_another_engine(
         worker._services = services
         worker._on_tick()
         assert services.telemetry_producer.buffer.pending_count > 0
+    finally:
+        if services.telemetry_delivery_worker is not None:
+            services.telemetry_delivery_worker.stop()
+        if services.telemetry_producer is not None:
+            services.telemetry_producer.close()
+        services.database.close()
+
+
+def test_telemetry_collection_failure_does_not_interrupt_demo_production(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("E10_ENABLED", "true")
+    monkeypatch.setenv("INFLUX_URL", "http://localhost:8087")
+    monkeypatch.setenv("INFLUX_TOKEN", "test-token")
+    monkeypatch.setenv("INFLUX_ORG", "test-org")
+    monkeypatch.setenv("INFLUX_BUCKET", "test-bucket")
+    monkeypatch.setenv("E10_BUFFER_PATH", str(tmp_path / "outbox.db"))
+
+    services = create_runtime_services(tmp_path / "line.db")
+    errors: list[str] = []
+    worker = HMIWorker(lambda: services)
+    worker._services = services
+    worker.error_occurred.connect(errors.append)
+    try:
+        assert services.demo_production is not None
+        assert services.telemetry_producer is not None
+        assert services.demo_production.engine is services.engine
+        services.demo_production.start()
+
+        def fail_collection(_engine: ProductionEngine):
+            raise ValueError("simulated telemetry collection failure")
+
+        monkeypatch.setattr(
+            services.telemetry_producer, "collect", fail_collection
+        )
+        worker._on_tick()
+
+        assert services.engine.status is EngineStatus.RUNNING
+        assert len(services.engine.list_orders()) == 25
+        assert errors and "production continues" in errors[-1]
+        assert services.telemetry_health.snapshot(0)["recent_errors"]
     finally:
         if services.telemetry_delivery_worker is not None:
             services.telemetry_delivery_worker.stop()

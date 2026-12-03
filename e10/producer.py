@@ -96,15 +96,26 @@ class TelemetryProducer:
                 if operation_index is None or operation_index >= len(station.operations)
                 else station.operations[operation_index].duration_seconds
             )
-            progress = (
-                0.0
-                if active_job is None
-                else min(100.0, active_job.total_elapsed_seconds / cycle_time * 100.0)
-            )
+            progress = 0.0
+            if active_job is not None:
+                progress = (
+                    100.0
+                    if operation_duration is None
+                    else min(
+                        100.0,
+                        active_job.operation_elapsed_seconds
+                        / operation_duration
+                        * 100.0,
+                    )
+                )
             points.append(
                 self._point(
                     "machine_telemetry",
-                    {"machine_id": station.machine_id, "machine_name": station.name},
+                    {
+                        "line": "main",
+                        "machine_id": station.machine_id,
+                        "machine_name": station.name,
+                    },
                     {
                         "machine_state": engine.machine_state(station.machine_id).value,
                         "engine_state": engine.status.value,

@@ -6,7 +6,12 @@ import sys
 from functools import partial
 from pathlib import Path
 
-SOURCE_ROOT = Path(__file__).resolve().parent / "src"
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
+
+SOURCE_ROOT = PROJECT_ROOT / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 

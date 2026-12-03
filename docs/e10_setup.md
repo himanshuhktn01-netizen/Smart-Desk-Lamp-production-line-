@@ -9,6 +9,14 @@ It never changes production state, schedules jobs, or creates another engine.
 The producer samples at a configurable interval; InfluxDB writes run on a
 separate background thread so network outages do not block production updates.
 
+The E10 branch's production database defaults to `data/e10-production.db`.
+`hmi.py`, the worker runtime, `Database`, the engine, and its production
+services share this single path and initialize it using this branch's schema.
+The former `data/lampline.db` path is not opened, copied, downgraded, or migrated;
+an existing MES database at that path remains untouched. The durable telemetry
+outbox defaults separately to `data/e10-telemetry.db` and is not the production
+database.
+
 Telemetry is buffered in a separate SQLite file (`data/e10-telemetry.db` by
 default), not in the production database. Samples are committed before delivery.
 Factory event IDs and the persisted row cursor prevent re-enqueueing already
@@ -32,12 +40,17 @@ Install the pinned client with the project requirements:
 python -m pip install -r requirements.txt
 ```
 
-Set these variables in the environment of the HMI process to enable telemetry:
+When `hmi.py` starts, it loads the project-root `.env` file before importing
+the HMI services. The file is located relative to `hmi.py`, so it works from
+any terminal directory. Copy `.env.example` to `.env`, then set the InfluxDB
+settings there. Set `E10_ENABLED=true` to enable telemetry; leaving it false
+keeps telemetry disabled. Existing process environment variables take
+precedence over `.env`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `E10_ENABLED` | `false` | Opt into telemetry in the operator HMI |
-| `INFLUX_URL` | required when enabled | InfluxDB base URL, such as `http://localhost:8086` |
+| `INFLUX_URL` | required when enabled | InfluxDB base URL, such as `http://localhost:8087` |
 | `INFLUX_TOKEN` | required when enabled | InfluxDB API token |
 | `INFLUX_ORG` | required when enabled | InfluxDB organization |
 | `INFLUX_BUCKET` | required when enabled | Target bucket |
@@ -47,20 +60,20 @@ Set these variables in the environment of the HMI process to enable telemetry:
 | `E10_BATCH_SIZE` | `500` | Maximum points in one write batch |
 | `INFLUX_TIMEOUT_MS` | `10000` | InfluxDB request timeout |
 
-PowerShell example after setting up the monitoring containers:
+For example, the project-root `.env` should contain:
 
-```powershell
-$env:E10_ENABLED = "true"
-$env:INFLUX_URL = "http://localhost:8086"
-$env:INFLUX_TOKEN = "<your-token>"
-$env:INFLUX_ORG = "smart-lamp"
-$env:INFLUX_BUCKET = "lamp-telemetry"
-python hmi.py
+```dotenv
+E10_ENABLED=true
+INFLUX_URL=http://localhost:8087
+INFLUX_TOKEN=your-token
+INFLUX_ORG=smart-lamp
+INFLUX_BUCKET=lamp-telemetry
 ```
 
 The telemetry feature is opt-in. Missing or invalid settings are reported by the
 HMI, and production remains available. InfluxDB connection or write failures
-are reported and buffered records are retried.
+are reported without exposing credential values, and buffered records are
+retried.
 
 The operator HMI includes a read-only **E10 Monitoring** page. It shows the
 latest local InfluxDB connection and delivery state, pending outbox count, last
@@ -68,68 +81,106 @@ successful write, recent local errors, and current M01-M07 snapshots. Use
 **Open Grafana** to open `GRAFANA_URL`. This page does not create another
 `ProductionEngine` and exposes no production controls.
 
+## Basic Lamp demo production
+
+The normal HMI **Start** action creates or resumes a persisted Basic Lamp demo
+run using the same `ProductionEngine` that supplies telemetry. Each run has 10
+logical demo orders containing 2 or 3 lamps each. The operator HMI displays the
+run ID, order-level packaged quantities, and total packaged progress. A run
+gracefully stops after every lamp has passed the engine's component inspection
+and final-test records and has been packaged. **Start** after completion creates
+a fresh run; completed orders remain in production history.
+
+The demo supplies its default assembly and packaging BOMs only when those BOMs
+are not already configured, and replenishes the required materials through the
+engine inventory service. Existing configured BOM quantities are respected.
+The demo submits pass decisions through the engine's QC and final-test APIs; it
+does not manufacture components outside the M01-M04 flow, bypass FIFO BINs, or
+write packaged-output counters directly. All demo product variants are Basic
+Lamp.
+
+## Interrupted production recovery
+
+If the engine process restarts while machine work is active, the HMI displays
+**RECOVERY REQUIRED** and blocks Start and new production requests. Open
+**Production Recovery** to inspect each original job, its recorded operation
+progress, completed operations, material use, genealogy, interruption reason,
+and timestamp. Enter an operator ID and inspection notes, then explicitly
+confirm **Inspect & Resume**. Recovery requeues the same job ID and preserves
+its progress and production history; it does not create replacement orders.
+
+The current quality/scrap workflow supports QC-dispositioned component batches,
+not interrupted machine work, so the recovery page does not offer scrap for
+these interruptions. Do not use Reset as a substitute for inspecting and
+resolving interrupted work. When all unresolved interruptions are approved,
+the existing run continues; it completes and stops after all 25 lamps are
+packaged.
+
 ## InfluxDB and Grafana with Docker Compose
 
-Copy `.env.example` to `.env`, then replace every placeholder password and
-token with values appropriate for the local environment. Do not commit `.env`.
-The InfluxDB token used by Grafana and the HMI must have access to the configured
-organization and bucket. The HMI needs write permission; Grafana needs read
-permission.
-
-The Compose file intentionally references the existing external resources
-`e10_influx-data`, `e10_grafana-data`, and `e10_default`, and pins the running
-service versions `influxdb:2.7` and `grafana/grafana:11.0.0`. It does not declare
-replacement volumes. The provisioning and dashboard bind mounts are now
-project-relative (`e10/grafana/provisioning` and `e10/grafana/dashboards`).
-
-**Do not run `up`, `down`, or another container lifecycle command against the
-currently running `influxdb` and `grafana` containers until the migration below
-is reviewed and scheduled.** The current containers have bind mounts into the
-previous Ball Pen workspace. Editing this repository's Compose file does not
-change the mounts of already-running containers. An `up` can attempt to
-reconcile/recreate named containers and must not be used as an ad-hoc migration.
-
-For a new environment with no running containers, make sure the required
-external network and named volumes already exist, copy `.env.example` to `.env`,
-and validate only (this does not start services):
+Copy `.env.example` to `.env` and replace all credential placeholders with
+unique strong values. `.env` is ignored by Git; do not commit it.
 
 ```powershell
-docker compose --env-file .env -f e10/docker-compose.yml config --quiet
+Copy-Item .env.example .env
 ```
 
-After confirming no conflicting containers are running, start and inspect the
-services manually:
+This Compose configuration creates an independent stack. It does not reference,
+reuse, modify, or remove the Ball Pen containers, volumes, or network:
+
+| Resource | Name |
+| --- | --- |
+| Compose project | `smartlamp-e10` |
+| InfluxDB service | `smartlamp-influxdb` (`influxdb:2.7`) |
+| Grafana service | `smartlamp-grafana` (`grafana/grafana:11.0.0`) |
+| Docker network | `smartlamp-e10-network` |
+| InfluxDB data volume | `smartlamp_influx_data` |
+| Grafana data volume | `smartlamp_grafana_data` |
+| InfluxDB host/container ports | `8087:8086` |
+| Grafana host/container ports | `3001:3000` |
+
+Services have no fixed `container_name`, so Docker Compose generates project-
+scoped container names. The dedicated network and volumes are created by
+Compose. Health checks gate Grafana startup on InfluxDB health and check
+Grafana's local health endpoint.
+
+Validate without starting containers:
 
 ```powershell
-docker compose --env-file .env -f e10/docker-compose.yml up -d
-docker compose --env-file .env -f e10/docker-compose.yml ps
+docker compose -p smartlamp-e10 -f e10/docker-compose.yml config
 ```
 
-For the existing running services, schedule a maintenance window and:
+Start and inspect only this independent stack:
 
-1. Record `docker inspect` output for `influxdb` and `grafana`, including their
-   image versions, network, volume names, bind sources, and published ports.
-2. Make and verify backups of both named data volumes. Preserve the existing
-   `e10_influx-data` and `e10_grafana-data` contents; do not remove or rename
-   them.
-3. Confirm that the provisioned datasource org, bucket, and token match the
-   current InfluxDB setup. Provisioning does not change InfluxDB's existing
-   setup or the password stored in an initialized Grafana data volume.
-4. Update the Grafana provisioning/dashboard bind mounts to this repository's
-   directories in the controlled deployment plan. Keep Grafana's existing
-   `/var/lib/grafana` data volume and the existing Docker network.
-5. Apply only the reviewed Grafana mount/provisioning change under operator
-   control, then verify Grafana's provisioning logs, datasource health, and
-   dashboard/alert list before considering InfluxDB changes.
+```powershell
+docker compose -p smartlamp-e10 -f e10/docker-compose.yml up -d
+docker compose -p smartlamp-e10 -f e10/docker-compose.yml ps
+```
 
-The Compose file includes both services and shares the existing network and
-volumes, but is not a live-container migration tool. Do not run these commands
-as part of a migration until the resulting effects on the existing named
-containers have been reviewed. The HMI never starts or stops Docker services.
+InfluxDB is available from the host at `http://localhost:8087`; Grafana is at
+`http://localhost:3001`. Grafana's provisioned datasource connects over the
+private stack network at `http://smartlamp-influxdb:8086`, not through localhost.
+Provisioning and dashboard mounts use the Smart Desk Lamp project-relative
+paths `e10/grafana/provisioning` and `e10/grafana/dashboards`.
+
+The Python producer runs outside Docker and should use
+`INFLUX_URL=http://localhost:8087` (also set in `.env.example`). The Python HMI
+and Docker Compose both read the project-root `.env`; credentials are never
+shown in HMI telemetry errors or telemetry logs.
+
+Stop only this stack while preserving its named volumes:
+
+```powershell
+docker compose -p smartlamp-e10 -f e10/docker-compose.yml down
+```
+
+Do not add `--volumes`/`-v`; that would delete the new Smart Lamp stack's
+persistent data. These commands do not target the separately named Ball Pen
+stack. The HMI never starts or stops Docker services.
 
 ## Grafana access, dashboards, and alerts
 
-Grafana is available at `http://localhost:3000`. For a newly initialized Grafana
+Grafana is available at `http://localhost:3001`. For a newly initialized Grafana
 database, the configured `GRAFANA_ADMIN_USER` and
 `GRAFANA_ADMIN_PASSWORD` are used. Existing Grafana data retains its current
 account credentials; changing the environment variable does not reset a
@@ -187,13 +238,12 @@ and shutdown; the HMI never starts or stops containers.
 
 ## Troubleshooting
 
-- **Compose reports a missing external resource:** confirm that `e10_default`,
-  `e10_influx-data`, and `e10_grafana-data` exist; do not create replacements
-  before checking the running deployment.
-- **Datasource unavailable:** verify Grafana and InfluxDB share `e10_default`,
-  that `INFLUX_ORG`, `INFLUX_BUCKET`, and `INFLUX_TOKEN` refer to the existing
-  InfluxDB setup, and inspect Grafana provisioning logs.
-- **Dashboard is empty:** confirm `E10_ENABLED=true` in the HMI process, the
+- **Datasource unavailable:** verify the Smart Lamp services share
+  `smartlamp-e10-network`, that the datasource URL is
+  `http://smartlamp-influxdb:8086`, and that `INFLUX_ORG`, `INFLUX_BUCKET`, and
+  `INFLUX_TOKEN` match the Smart Lamp InfluxDB initialization values.
+- **Dashboard is empty:** confirm `E10_ENABLED=true` in the project-root `.env`
+  (or the HMI process environment), the
   HMI is running, its outbox is draining, the configured bucket is correct, and
   the dashboard time range includes recent points.
 - **HMI shows pending points or errors:** production can continue while E10

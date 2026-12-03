@@ -148,6 +148,8 @@ class ProductionHistoryPage(QWidget):
                 item.get("operation_elapsed_seconds"),
                 item.get("interrupted_at"),
                 item.get("disposition") or "Awaiting inspection",
+                item.get("recovery_operator_id") or "—",
+                item.get("inspection_notes") or "—",
             )
             for item in snapshot.get("interruptions", [])
         ]
@@ -161,6 +163,8 @@ class ProductionHistoryPage(QWidget):
                 "Elapsed (s)",
                 "Interrupted",
                 "Disposition",
+                "Operator",
+                "Inspection Notes",
             ),
             interruption_rows,
             empty_text="No interrupted operations have been recorded.",

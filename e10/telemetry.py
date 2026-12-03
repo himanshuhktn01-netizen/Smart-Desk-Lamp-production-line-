@@ -19,6 +19,23 @@ from urllib.parse import urlsplit
 LOGGER = logging.getLogger(__name__)
 DEFAULT_BUFFER_PATH = Path("data") / "e10-telemetry.db"
 
+
+def redact_telemetry_secrets(message: str) -> str:
+    """Redact secret-valued process settings before telemetry errors are exposed."""
+
+    for name, value in os.environ.items():
+        upper_name = name.upper()
+        if value and (
+            upper_name == "INFLUX_URL"
+            or any(
+                marker in upper_name
+                for marker in ("TOKEN", "PASSWORD", "SECRET", "API_KEY")
+            )
+        ):
+            message = message.replace(value, "[REDACTED]")
+    return message
+
+
 FieldValue = str | int | float | bool
 
 
@@ -537,6 +554,7 @@ class TelemetryHealth:
             self._last_successful_at = occurred_at.astimezone(timezone.utc).isoformat()
 
     def record_error(self, message: str) -> None:
+        message = redact_telemetry_secrets(message)
         with self._lock:
             self._influx_status = "Unavailable"
             self._delivery_status = "Retrying"
@@ -640,7 +658,7 @@ class TelemetryDeliveryWorker:
                 self._stop_event.wait(self.retry_interval_seconds)
 
     def _report_error(self, error: Exception) -> None:
-        message = str(error)
+        message = redact_telemetry_secrets(str(error))
         self.health.record_error(message)
         if message != self._last_error:
             LOGGER.warning(
@@ -650,8 +668,11 @@ class TelemetryDeliveryWorker:
             if self.on_error is not None:
                 try:
                     self.on_error(message)
-                except Exception:
-                    LOGGER.exception("E10 telemetry error callback failed")
+                except Exception as callback_error:
+                    LOGGER.error(
+                        "E10 telemetry error callback failed: %s",
+                        redact_telemetry_secrets(str(callback_error)),
+                    )
         else:
             LOGGER.debug("E10 telemetry retry remains unavailable: %s", message)
         self._last_error = message

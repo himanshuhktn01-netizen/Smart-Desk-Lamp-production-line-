@@ -26,6 +26,7 @@ from HMI.pages.machine_monitor import MachineMonitorPage
 from HMI.pages.overview import OverviewPage
 from HMI.pages.production_history import ProductionHistoryPage
 from HMI.pages.production_line import ProductionLinePage
+from HMI.pages.recovery import ProductionRecoveryPage
 from HMI.pages.qc import QualityControlPage
 from HMI.styles import apply_industrial_theme
 from HMI.workers import HMIWorker, RuntimeFactory
@@ -39,6 +40,7 @@ PAGE_LABELS = (
     "Inventory & BINs",
     "Production History",
     "E10 Monitoring",
+    "Production Recovery",
 )
 
 
@@ -97,6 +99,7 @@ class MainWindow(QMainWindow):
             InventoryBinsPage,
             ProductionHistoryPage,
             E10MonitoringPage,
+            lambda: ProductionRecoveryPage(actor_id=self._actor_id),
         )
         for index, (label, constructor) in enumerate(zip(PAGE_LABELS, page_constructors)):
             button = QPushButton(label, sidebar)
@@ -113,6 +116,8 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
             if isinstance(page, MachineMonitorPage):
                 page.machine_action_requested.connect(self._machine_action)
+            if isinstance(page, ProductionRecoveryPage):
+                page.recovery_requested.connect(self._recovery_action)
         side_layout.addStretch(1)
         self.fault_button = QPushButton("Fault Dashboard", sidebar)
         self.fault_button.setObjectName("fault_dashboard_button")
@@ -217,6 +222,19 @@ class MainWindow(QMainWindow):
         """Route an individual machine control through the production engine."""
 
         self._dispatch(action, machine_id)
+
+    def _recovery_action(
+        self, interruption_id: str, operator_id: str, inspection_notes: str
+    ) -> None:
+        """Queue the confirmed recovery decision for worker-thread execution."""
+
+        self._dispatch(
+            "resolve_interruption",
+            interruption_id,
+            True,
+            operator_id,
+            inspection_notes,
+        )
 
     def _confirm_force_stop(self) -> None:
         answer = QMessageBox.question(

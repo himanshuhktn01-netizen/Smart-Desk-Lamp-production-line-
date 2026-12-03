@@ -1,6 +1,7 @@
 # Adaptive Smart Desk Lamp Production Line
 
-A deterministic Python production-line simulation for manufacturing Basic, Smart, and Premium desk lamps through M01-M07.
+A deterministic Python production-line simulation. The E10 branch's automatic
+demo profile produces Basic Lamps through M01-M07.
 
 ## Implemented system
 
@@ -31,7 +32,16 @@ From the repository root:
 python hmi.py
 ```
 
-The application uses `data/lampline.db` by default.
+Click **Start** to create or resume the E10 Basic Lamp demo run; no separate
+order-entry step is needed. A run contains up to 10 demo orders of 2–3 lamps
+each. The HMI shows packaged quantities and run progress, and the engine
+gracefully stops after all lamps are packaged. Starting again after completion
+creates a fresh run while retaining prior production history. The demo uses
+the same M01–M07 engine, inventory, quality checks, assembly, testing, and
+packaging path as production; it does not create a second engine.
+
+The E10 branch uses `data/e10-production.db` by default. It does not open or
+migrate a database from another branch.
 
 ## Run tests
 
@@ -52,7 +62,8 @@ this branch.
 
 See [docs/e10_setup.md](docs/e10_setup.md) for environment configuration,
 telemetry buffering, dashboard and alert descriptions, and Docker Compose
-commands. The E10 page reports local delivery health and links to Grafana.
+commands and the Basic Lamp demo run behavior. The E10 page reports local
+delivery health and links to Grafana.
 Docker is operated manually; opening or closing the HMI never starts or stops
 monitoring containers. Existing Docker resources must be migrated during an
 operator-controlled maintenance window; do not run Compose against the already
