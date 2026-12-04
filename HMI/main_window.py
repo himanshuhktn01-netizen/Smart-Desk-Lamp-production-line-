@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from HMI.fault_dashboard import FaultDashboardDialog
 from HMI.pages.inventory_bins import InventoryBinsPage
 from HMI.pages.machine_monitor import MachineMonitorPage
+from HMI.pages.maintenance import MaintenancePage
 from HMI.pages.overview import OverviewPage
 from HMI.pages.production_history import ProductionHistoryPage
 from HMI.pages.production_line import ProductionLinePage
@@ -37,6 +38,7 @@ PAGE_LABELS = (
     "Quality Control",
     "Inventory & BINs",
     "Production History",
+    "Maintenance / CMMS",
 )
 
 
@@ -94,6 +96,7 @@ class MainWindow(QMainWindow):
             QualityControlPage,
             InventoryBinsPage,
             ProductionHistoryPage,
+            MaintenancePage,
         )
         for index, (label, constructor) in enumerate(zip(PAGE_LABELS, page_constructors)):
             button = QPushButton(label, sidebar)
@@ -110,6 +113,12 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
             if isinstance(page, MachineMonitorPage):
                 page.machine_action_requested.connect(self._machine_action)
+            if isinstance(page, MaintenancePage):
+                page.action_requested.connect(
+                    lambda action, arguments: self.action_requested.emit(
+                        action, arguments
+                    )
+                )
         side_layout.addStretch(1)
         self.fault_button = QPushButton("Fault Dashboard", sidebar)
         self.fault_button.setObjectName("fault_dashboard_button")
@@ -188,13 +197,19 @@ class MainWindow(QMainWindow):
         self.worker.snapshot_ready.connect(self._on_snapshot)
         self.worker.error_occurred.connect(self._show_error)
         self.worker.operation_completed.connect(self._on_operation_completed)
+        self.worker.maintenance_history_ready.connect(
+            self._on_maintenance_history_ready
+        )
+        self.worker.maintenance_report_finished.connect(
+            self._on_maintenance_report_finished
+        )
         self.worker_thread.finished.connect(self.worker.deleteLater)
         self.worker_thread.start()
         self.navigate_to(0)
         apply_industrial_theme(self)
 
     def navigate_to(self, index: int) -> None:
-        """Switch between the six primary production views."""
+        """Switch between the production views and integrated maintenance page."""
 
         if not 0 <= index < len(self._pages):
             raise IndexError("unknown HMI page")
@@ -276,6 +291,18 @@ class MainWindow(QMainWindow):
     def _on_operation_completed(self, action: str) -> None:
         self.error_banner.hide()
         self.statusBar().showMessage(f"{action.replace('_', ' ').title()} completed.", 5000)
+
+    def _on_maintenance_history_ready(self, rows: object) -> None:
+        page = self._pages[PAGE_LABELS.index("Maintenance / CMMS")]
+        if isinstance(page, MaintenancePage):
+            page.update_machine_history(rows)
+
+    def _on_maintenance_report_finished(self, destination: str) -> None:
+        self.error_banner.hide()
+        self.statusBar().showMessage(
+            f"Maintenance report saved: {destination}",
+            10000,
+        )
 
     def open_fault_dashboard(self) -> None:
         """Open the independent fault view without affecting primary navigation."""

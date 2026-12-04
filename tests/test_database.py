@@ -221,6 +221,7 @@ def test_fault_schema_migration_preserves_existing_records(tmp_path):
                 "ALTER TABLE machine_interruption_records DROP COLUMN fault_id"
             )
             for column in (
+                "requires_maintenance",
                 "recovery_completed_at",
                 "affected_work_json",
                 "resolution_disposition",

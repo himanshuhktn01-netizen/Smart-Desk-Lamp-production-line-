@@ -65,6 +65,7 @@ class FaultRecord:
     resolution_disposition: str
     affected_work: tuple[Mapping[str, object], ...]
     recovery_completed_at: Optional[datetime]
+    requires_maintenance: bool
 
     @property
     def active(self) -> bool:
@@ -170,6 +171,7 @@ class FaultManager:
         machine_id: Optional[str] = None,
         code: str = "",
         condition_key: str = "",
+        requires_maintenance: bool = False,
         affected_components: Iterable[object] = (),
         auto_close_information: Optional[bool] = None,
     ) -> FaultRecord:
@@ -187,6 +189,8 @@ class FaultManager:
             raise ValueError("fault code must be a string")
         if not isinstance(condition_key, str):
             raise ValueError("fault condition key must be a string")
+        if not isinstance(requires_maintenance, bool):
+            raise ValueError("requires_maintenance must be a bool")
         if fault_severity in (FaultSeverity.CRITICAL, FaultSeverity.EMERGENCY):
             if not isinstance(machine_id, str) or not machine_id.strip():
                 raise ValueError("critical and emergency faults require a machine")
@@ -241,8 +245,35 @@ class FaultManager:
             ).fetchone()
             if existing is not None:
                 previous_severity = FaultSeverity(existing["severity"])
+                if requires_maintenance and not bool(existing["requires_maintenance"]):
+                    connection.execute(
+                        "UPDATE fault_records SET requires_maintenance = 1 "
+                        "WHERE fault_id = ?",
+                        (existing["fault_id"],),
+                    )
+                    self._append_history(
+                        connection,
+                        existing["fault_id"],
+                        "maintenance_required",
+                        "system",
+                        now,
+                        {"reason": normalized_condition},
+                    )
+                    self._append_event(
+                        connection,
+                        "fault.maintenance_classified",
+                        now,
+                        {
+                            "fault_id": existing["fault_id"],
+                            "machine_id": machine_id,
+                            "severity": previous_severity.value,
+                            "requires_maintenance": True,
+                        },
+                    )
                 if _severity_rank(fault_severity) <= _severity_rank(previous_severity):
-                    return self._record_from_row(existing)
+                    return self._record_from_row(
+                        self._get_row(connection, existing["fault_id"])
+                    )
                 previous_work = json.loads(existing["affected_work_json"])
                 merged_work: list[Mapping[str, object]] = []
                 seen_work: set[str] = set()
@@ -255,7 +286,8 @@ class FaultManager:
                 connection.execute(
                     """
                     UPDATE fault_records SET severity = ?, description = ?, code = ?,
-                        affected_work_json = ? WHERE fault_id = ?
+                        affected_work_json = ?, requires_maintenance = ?
+                    WHERE fault_id = ?
                     """,
                     (
                         fault_severity.value,
@@ -263,6 +295,10 @@ class FaultManager:
                         code.strip() or existing["code"],
                         json.dumps(
                             merged_work, separators=(",", ":"), allow_nan=False
+                        ),
+                        int(
+                            requires_maintenance
+                            or bool(existing["requires_maintenance"])
                         ),
                         fault_id,
                     ),
@@ -277,6 +313,10 @@ class FaultManager:
                         "previous_severity": previous_severity.value,
                         "severity": fault_severity.value,
                         "description": description.strip(),
+                        "requires_maintenance": (
+                            requires_maintenance
+                            or bool(existing["requires_maintenance"])
+                        ),
                     },
                 )
                 self._append_event(
@@ -288,6 +328,10 @@ class FaultManager:
                         "previous_severity": previous_severity.value,
                         "severity": fault_severity.value,
                         "machine_id": machine_id,
+                        "requires_maintenance": (
+                            requires_maintenance
+                            or bool(existing["requires_maintenance"])
+                        ),
                     },
                 )
             else:
@@ -297,6 +341,7 @@ class FaultManager:
                     code=code.strip(),
                     machine_id=machine_id,
                     timestamp=now,
+                    requires_maintenance=requires_maintenance,
                 )
                 auto_closed = (
                     fault_severity is FaultSeverity.INFORMATION and close_information
@@ -306,9 +351,10 @@ class FaultManager:
                     """
                     INSERT INTO fault_records
                         (fault_id, severity, description, code, machine_id, timestamp,
-                         condition_key, notification_closed_at, resolved_by, resolved_at,
+                         requires_maintenance, condition_key, notification_closed_at,
+                         resolved_by, resolved_at,
                          resolution_notes, resolution_disposition, affected_work_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fault.fault_id,
@@ -317,6 +363,7 @@ class FaultManager:
                         fault.code,
                         fault.machine_id,
                         now.isoformat(),
+                        int(requires_maintenance),
                         normalized_condition,
                         now.isoformat() if auto_closed else None,
                         "system" if auto_closed else None,
@@ -339,6 +386,7 @@ class FaultManager:
                         "machine_id": machine_id,
                         "condition_key": normalized_condition,
                         "description": fault.description,
+                        "requires_maintenance": requires_maintenance,
                     },
                 )
                 if auto_closed:
@@ -366,6 +414,7 @@ class FaultManager:
                             "severity": fault.severity.value,
                             "machine_id": machine_id,
                             "condition_key": normalized_condition,
+                            "requires_maintenance": requires_maintenance,
                         },
                     )
 
@@ -736,4 +785,5 @@ class FaultManager:
             resolution_disposition=row["resolution_disposition"],
             affected_work=tuple(json.loads(row["affected_work_json"])),
             recovery_completed_at=_timestamp(row["recovery_completed_at"]),
+            requires_maintenance=bool(row["requires_maintenance"]),
         )

@@ -13,10 +13,13 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from CMMS.services.maintenance_service import MaintenanceService
 from HMI.main_window import PAGE_LABELS, MainWindow
 from HMI.pages.machine_monitor import MachineMonitorPage
+from HMI.pages.maintenance import MaintenancePage
 from HMI.workers import RuntimeServices, create_runtime_services
 from lampline.core.engine import ProductionEngine
 from lampline.core.models import LampVariant
@@ -152,24 +155,61 @@ def make_services(
     return RuntimeServices(database, engine, manager)
 
 
-def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any) -> None:
-    """The fault dialog remains separate from the six primary navigation pages."""
+def test_window_has_seven_navigable_pages(application: QApplication, tmp_path: Any) -> None:
+    """The maintenance page is additive to the existing production navigation."""
 
     window = MainWindow(lambda: make_services(str(tmp_path / "line.db")))
     window.show()
     assert wait_until(application, lambda: window._last_snapshot is not None)
-    assert len(window._pages) == len(PAGE_LABELS) == 6
-    assert window.stack.count() == 6
+    assert len(window._pages) == len(PAGE_LABELS) == 7
+    assert window.stack.count() == 7
+    assert PAGE_LABELS[:6] == (
+        "Overview",
+        "Production Line",
+        "Machine Monitoring",
+        "Quality Control",
+        "Inventory & BINs",
+        "Production History",
+    )
     assert tuple(button.text() for button in window._nav_buttons) == PAGE_LABELS
 
     for index, button in enumerate(window._nav_buttons):
         button.click()
         assert window.stack.currentIndex() == index
 
+    maintenance_page = window._pages[6]
+    assert isinstance(maintenance_page, MaintenancePage)
+    assert tuple(
+        maintenance_page.tabs.tabText(index)
+        for index in range(maintenance_page.tabs.count())
+    ) == (
+        "Dashboard",
+        "Overview",
+        "Weekly Schedule",
+        "Upcoming",
+        "Due",
+        "Overdue",
+        "In Progress",
+        "Completed",
+        "Execution",
+        "Work Orders",
+        "Active Breakdowns",
+        "Breakdowns",
+        "Corrective Work",
+        "Technicians",
+        "Assignments",
+        "Checklists",
+        "Spare Parts",
+        "Part Reservations",
+        "Part History",
+        "History",
+        "Reports",
+    )
+
     window.fault_button.click()
     application.processEvents()
     assert window._fault_dialog is not None
-    assert window.stack.count() == 6
+    assert window.stack.count() == 7
     assert "not authenticated or configured" in window._fault_dialog.authorization_notice.text()
     window.close()
     assert not window.worker_thread.isRunning()
@@ -204,6 +244,160 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     window.close()
     assert database_path.exists()
     assert not window.worker_thread.isRunning()
+
+
+def test_maintenance_tab_displays_all_machines_from_independent_database(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    """The normal worker feeds maintenance data without changing engine state."""
+
+    window = MainWindow(
+        partial(
+            create_runtime_services,
+            tmp_path / "line.db",
+            maintenance_database_path=tmp_path / "cmms.db",
+        )
+    )
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    window.navigate_to(6)
+
+    page = window._pages[6]
+    assert isinstance(page, MaintenancePage)
+    assert page.machines_page.table is not None
+    assert page.machines_page.table.rowCount() == 7
+    assert page.machines_page.table.item(0, 0).text() == "M01"
+    assert page.machines_page.table.item(6, 0).text() == "M07"
+    assert page.summary_page.table is not None
+    assert page.summary_page.table.item(0, 0).text() == "5"
+    assert page.upcoming_page.table is not None
+    assert page.upcoming_page.table.rowCount() == 5
+    tab_names = {
+        page.tabs.tabText(index) for index in range(page.tabs.count())
+    }
+    assert {
+        "Active Breakdowns",
+        "Corrective Work",
+        "Technicians",
+        "Assignments",
+        "Checklists",
+        "Spare Parts",
+        "Part Reservations",
+        "Part History",
+    } <= tab_names
+    assert page.corrective_orders_page.table is not None
+    assert page.checklists_page.table is not None
+    assert page.parts_page.table is not None
+    emitted_actions: list[tuple[str, object]] = []
+    page.action_requested.connect(
+        lambda action, args: emitted_actions.append((action, args))
+    )
+    page.corrective_summary_edit.setText("Manual pump inspection")
+    page._create_corrective_order()
+    assert emitted_actions[-1][0] == "create_corrective_work_order"
+    assert emitted_actions[-1][1][0] == "M01"
+    assert window._last_snapshot["engine_status"] == "STOPPED"
+    assert len(window._last_snapshot["machines"]) == 7
+    window.close()
+
+
+def test_maintenance_execution_actions_follow_live_machine_and_work_order_state(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    service = MaintenanceService(
+        tmp_path / "cmms.db",
+        production_database_path=tmp_path / "line.db",
+    )
+    service.run_preventive_scheduler(0)
+    maintenance_data = service.dashboard_snapshot(0)
+    work_order = next(
+        order
+        for order in maintenance_data["work_orders"]
+        if order["machine_id"] == "M01"
+    )
+    machine = next(
+        item for item in maintenance_data["machines"] if item["machine_id"] == "M01"
+    )
+    machine.update(
+        {
+            "production_state": "Running",
+            "active_operation": "Press operation",
+            "active_job": {"status": "RUNNING"},
+            "outstanding_faults": (),
+        }
+    )
+    page = MaintenancePage()
+    page.update_snapshot({"maintenance": maintenance_data})
+    actions: list[tuple[str, object]] = []
+    page.action_requested.connect(
+        lambda action, arguments: actions.append((action, arguments))
+    )
+    table = page.work_orders_page.table
+    assert table is not None
+
+    def select_order() -> None:
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if (
+                item is not None
+                and item.data(Qt.ItemDataRole.UserRole)
+                == work_order["work_order_id"]
+            ):
+                table.selectRow(row)
+                page._work_order_selected(row, 0)
+                return
+        raise AssertionError("M01 preventive work order was not displayed")
+
+    select_order()
+    assert page.request_maintenance_button.isEnabled()
+    page.request_maintenance_button.click()
+    assert actions[-1][0] == "request_engine_maintenance"
+
+    execution_request = {
+        "request_id": "execution-1",
+        "work_order_id": work_order["work_order_id"],
+        "machine_id": "M01",
+        "status": "READY_FOR_MAINTENANCE",
+        "blocking_reason": "",
+    }
+    work_order["maintenance_execution"] = execution_request
+    maintenance_data["maintenance_execution_requests"] = [execution_request]
+    machine.update({"production_state": "Maintenance", "active_job": None})
+    page.update_snapshot({"maintenance": maintenance_data})
+    select_order()
+    assert not page.start_work_button.isEnabled()
+    maintenance_data["assignments"] = [
+        {
+            "work_order_id": work_order["work_order_id"],
+            "technician_id": "TECH-001",
+            "technician_name": "Avery Morgan",
+            "unassigned_at": None,
+        }
+    ]
+    page.update_snapshot({"maintenance": maintenance_data})
+    select_order()
+    assert page.start_work_button.isEnabled()
+    page.start_work_button.click()
+    assert actions[-1][0] == "start_engine_maintenance"
+
+    execution_request["status"] = "IN_MAINTENANCE"
+    work_order["lifecycle_status"] = "IN_PROGRESS"
+    page.update_snapshot({"maintenance": maintenance_data})
+    select_order()
+    assert page.complete_work_button.isEnabled()
+    page.complete_work_button.click()
+    assert actions[-1][0] == "complete_engine_maintenance"
+
+    execution_request["status"] = "COMPLETED_AWAITING_RELEASE"
+    work_order["lifecycle_status"] = "COMPLETED"
+    page.update_snapshot({"maintenance": maintenance_data})
+    select_order()
+    assert page.release_machine_button.isEnabled()
+    page.release_machine_button.click()
+    assert actions[-1][0] == "release_engine_maintenance"
+    page.close()
 
 
 def test_controls_run_in_worker_and_database_closes_on_worker(

@@ -190,6 +190,7 @@ def test_inventory_materials_and_schema_migration_persist(tmp_path):
                 "ALTER TABLE machine_interruption_records DROP COLUMN fault_id"
             )
             for column in (
+                "requires_maintenance",
                 "recovery_completed_at",
                 "affected_work_json",
                 "resolution_disposition",

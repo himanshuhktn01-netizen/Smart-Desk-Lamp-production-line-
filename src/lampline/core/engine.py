@@ -76,6 +76,14 @@ class EngineStatus(str, Enum):
     HELD = "HELD"
 
 
+class MaintenanceInterlockStatus(str, Enum):
+    """Engine-side readiness of an idempotent maintenance request."""
+
+    WAITING_FOR_OPERATION = "WAITING_FOR_OPERATION"
+    READY_FOR_MAINTENANCE = "READY_FOR_MAINTENANCE"
+    BLOCKED_BY_FAULT = "BLOCKED_BY_FAULT"
+
+
 class ProductionOrderStatus(str, Enum):
     """Observable progress stages for one explicitly requested lamp."""
 
@@ -235,6 +243,7 @@ class ProductionEngine:
             if self.state_manager.state(machine_id) is MachineState.PAUSED
         }
         self._machine_fault_holds: dict[str, dict[str, FaultSeverity]] = {}
+        self._maintenance_requests: dict[str, str] = {}
         self._block_reasons: dict[str, str] = {}
         self._initialize_engine_state()
         if self._status is EngineStatus.HELD:
@@ -357,7 +366,15 @@ class ProductionEngine:
             )
         self._status = EngineStatus.STOPPED
         for machine_id in self._runtimes:
-            target = self._fault_hold_state(machine_id) or MachineState.STOPPED
+            target = (
+                self._fault_hold_state(machine_id)
+                or (
+                    self.state_manager.state(machine_id)
+                    if self.state_manager.state(machine_id)
+                    in (MachineState.MAINTENANCE, MachineState.FAULT)
+                    else MachineState.STOPPED
+                )
+            )
             if self.state_manager.state(machine_id) is not target:
                 self._transition(machine_id, target, "unclean engine recovery")
 
@@ -562,7 +579,11 @@ class ProductionEngine:
             raise RuntimeError(f"cannot start production from {self._status.value}")
         self._machine_pause_requested.clear()
         for machine_id, runtime in self._runtimes.items():
-            if machine_id in self._machine_fault_holds:
+            if machine_id in self._maintenance_requests:
+                runtime.resume_maintenance_operations()
+                self._persist_jobs(runtime.jobs)
+                continue
+            if self._machine_is_held(machine_id):
                 continue
             for job in runtime.jobs:
                 if job.status is RuntimeJobStatus.PAUSED:
@@ -653,7 +674,15 @@ class ProductionEngine:
             self._status = EngineStatus.STOPPED
             self._persist_engine_state_on(connection, now)
         for machine_id in self._runtimes:
-            target = self._fault_hold_state(machine_id) or MachineState.STOPPED
+            target = (
+                self._fault_hold_state(machine_id)
+                or (
+                    self.state_manager.state(machine_id)
+                    if self.state_manager.state(machine_id)
+                    in (MachineState.MAINTENANCE, MachineState.FAULT)
+                    else MachineState.STOPPED
+                )
+            )
             self._transition(machine_id, target, "force stop")
         return tuple(interruptions)
 
@@ -669,7 +698,29 @@ class ProductionEngine:
         self._persist_engine_state()
         self._record_event("production.held", {})
         for machine_id in self._runtimes:
-            target = self._fault_hold_state(machine_id) or MachineState.PAUSED
+            current_state = self.state_manager.state(machine_id)
+            has_partial_operation = any(
+                job.status is RuntimeJobStatus.PAUSED
+                and job.current_operation is not None
+                and job.operation_elapsed_seconds > 0
+                for job in self._runtimes[machine_id].jobs
+            )
+            target = self._fault_hold_state(machine_id)
+            if target is None:
+                if current_state is MachineState.FAULT:
+                    target = MachineState.FAULT
+                elif (
+                    machine_id in self._maintenance_requests
+                    and has_partial_operation
+                ):
+                    target = MachineState.PAUSED
+                elif (
+                    machine_id in self._maintenance_requests
+                    or current_state is MachineState.MAINTENANCE
+                ):
+                    target = MachineState.MAINTENANCE
+                else:
+                    target = MachineState.PAUSED
             self._transition(machine_id, target, "production held")
 
     def pause_machine(self, machine_id: str) -> None:
@@ -699,9 +750,12 @@ class ProductionEngine:
                 raise RuntimeError("the production line is not held")
             self._status = EngineStatus.RUNNING
             for current_machine, runtime in self._runtimes.items():
-                if (
+                if current_machine in self._maintenance_requests:
+                    runtime.resume_maintenance_operations()
+                elif (
                     current_machine not in self._machine_pause_requested
                     and current_machine not in self._machine_fault_holds
+                    and not self._machine_is_held(current_machine)
                 ):
                     runtime.resume_paused()
                 self._persist_jobs(runtime.jobs)
@@ -715,6 +769,25 @@ class ProductionEngine:
             raise RuntimeError("production must be running to resume one machine")
         if machine_id in self._machine_fault_holds:
             raise RuntimeError("fault resolution and operator recovery are required first")
+        if self.state_manager.state(machine_id) is MachineState.FAULT:
+            raise RuntimeError("machine fault requires authorized recovery")
+        if machine_id in self._maintenance_requests:
+            if not runtime.resume_maintenance_operations():
+                raise RuntimeError(
+                    "no interrupted production operation is waiting on this machine"
+                )
+            self._persist_jobs(runtime.jobs)
+            self._record_event(
+                "machine.maintenance_operation_resumed",
+                {"machine_id": machine_id},
+            )
+            self._schedule_work(set())
+            return
+        if (
+            machine_id in self._maintenance_requests
+            or self.state_manager.state(machine_id) is MachineState.MAINTENANCE
+        ):
+            raise RuntimeError("maintenance interlock must be released first")
         self._machine_pause_requested.discard(machine_id)
         runtime.resume_paused()
         self._persist_jobs(runtime.jobs)
@@ -1139,6 +1212,92 @@ class ProductionEngine:
         self._runtime(machine_id)
         return self.state_manager.state(machine_id)
 
+    def maintenance_request_id(self, machine_id: str) -> str | None:
+        """Return the active engine interlock identifier for one machine."""
+
+        self._runtime(machine_id)
+        return self._maintenance_requests.get(machine_id)
+
+    def request_maintenance(
+        self, machine_id: str, request_id: str
+    ) -> MaintenanceInterlockStatus:
+        """Interlock one machine and enter maintenance only at a safe boundary."""
+
+        runtime = self._runtime(machine_id)
+        if not request_id.strip():
+            raise ValueError("maintenance request ID must not be empty")
+        existing_id = self._maintenance_requests.get(machine_id)
+        if existing_id is not None and existing_id != request_id:
+            raise RuntimeError(
+                f"machine {machine_id} already has maintenance request {existing_id}"
+            )
+        is_new = existing_id is None
+        self._maintenance_requests[machine_id] = request_id
+        if is_new:
+            self._record_event(
+                "machine.maintenance_requested",
+                {"machine_id": machine_id, "maintenance_request_id": request_id},
+            )
+
+        fault_state = self._fault_hold_state(machine_id)
+        if fault_state is not None or self.state_manager.state(machine_id) is MachineState.FAULT:
+            return MaintenanceInterlockStatus.BLOCKED_BY_FAULT
+        if runtime.running_jobs:
+            for job in runtime.running_jobs:
+                job.stop_after_operation = True
+            self._persist_jobs(runtime.jobs)
+            return MaintenanceInterlockStatus.WAITING_FOR_OPERATION
+        if any(
+            job.status is RuntimeJobStatus.PAUSED
+            and job.current_operation is not None
+            and job.operation_elapsed_seconds > 0
+            for job in runtime.jobs
+        ):
+            return MaintenanceInterlockStatus.WAITING_FOR_OPERATION
+
+        if self.state_manager.state(machine_id) is not MachineState.MAINTENANCE:
+            self._transition(
+                machine_id,
+                MachineState.MAINTENANCE,
+                "maintenance request accepted at an operation boundary",
+            )
+        return MaintenanceInterlockStatus.READY_FOR_MAINTENANCE
+
+    def release_maintenance(self, machine_id: str, request_id: str) -> MachineState:
+        """Release one completed interlock without clearing faults or restarting."""
+
+        self._runtime(machine_id)
+        if self._maintenance_requests.get(machine_id) != request_id:
+            raise ValueError("machine has no matching active maintenance request")
+        unresolved_faults = tuple(
+            fault
+            for fault in self.fault_manager.list_faults(active_only=True)
+            if fault.machine_id == machine_id
+            and (
+                fault.requires_maintenance
+                or fault.severity
+                in (FaultSeverity.CRITICAL, FaultSeverity.EMERGENCY)
+            )
+        )
+        if unresolved_faults or self._machine_fault_holds.get(machine_id):
+            raise RuntimeError(
+                "resolve the machine's outstanding fault and recovery restrictions first"
+            )
+        if self.state_manager.state(machine_id) is not MachineState.MAINTENANCE:
+            raise RuntimeError("machine is not in the Maintenance state")
+        if self._runtimes[machine_id].running_jobs:
+            raise RuntimeError("machine still has active production operations")
+
+        del self._maintenance_requests[machine_id]
+        self._record_event(
+            "machine.maintenance_released",
+            {"machine_id": machine_id, "maintenance_request_id": request_id},
+        )
+        self._refresh_machine_states(released_machines={machine_id})
+        if self._status is EngineStatus.RUNNING:
+            self._schedule_work(set())
+        return self.state_manager.state(machine_id)
+
     def machine_capacity(self, machine_id: str) -> int:
         """Return the configured number of concurrent jobs for a machine."""
 
@@ -1348,8 +1507,10 @@ class ProductionEngine:
                         and job.status is RuntimeJobStatus.INTERRUPTED
                     ):
                         job.status = RuntimeJobStatus.QUEUED
-            runtime.resume_paused()
+            if machine_id not in self._maintenance_requests:
+                runtime.resume_paused()
         self._persist_jobs(runtime.jobs)
+        self._refresh_machine_states(recovered_machines={machine_id})
         self._record_event(
             "machine.fault_recovery_completed",
             {
@@ -1860,8 +2021,16 @@ class ProductionEngine:
             production_running=True,
         )
 
-    def _refresh_machine_states(self) -> None:
+    def _refresh_machine_states(
+        self,
+        *,
+        released_machines: set[str] | None = None,
+        recovered_machines: set[str] | None = None,
+    ) -> None:
+        released_machines = released_machines or set()
+        recovered_machines = recovered_machines or set()
         for machine_id, runtime in self._runtimes.items():
+            current = self.state_manager.state(machine_id)
             fault_state = self._fault_hold_state(machine_id)
             if fault_state is not None:
                 if fault_state is MachineState.PAUSED and runtime.running_jobs:
@@ -1870,6 +2039,33 @@ class ProductionEngine:
                 else:
                     target = fault_state
                     reason = "machine held for fault resolution and recovery"
+            elif (
+                current is MachineState.FAULT
+                and machine_id not in recovered_machines
+            ):
+                target = MachineState.FAULT
+                reason = "machine fault requires resolution and recovery"
+            elif machine_id in self._maintenance_requests:
+                if runtime.running_jobs:
+                    target = MachineState.RUNNING
+                    reason = "finishing current operations before maintenance"
+                elif any(
+                    job.status is RuntimeJobStatus.PAUSED
+                    and job.current_operation is not None
+                    and job.operation_elapsed_seconds > 0
+                    for job in runtime.jobs
+                ):
+                    target = MachineState.PAUSED
+                    reason = "waiting to resume the current operation before maintenance"
+                else:
+                    target = MachineState.MAINTENANCE
+                    reason = "machine interlocked for maintenance"
+            elif (
+                current is MachineState.MAINTENANCE
+                and machine_id not in released_machines
+            ):
+                target = MachineState.MAINTENANCE
+                reason = "machine interlocked for maintenance"
             elif self._status is EngineStatus.STOPPED:
                 target = MachineState.STOPPED
                 reason = "production stopped"
@@ -1901,11 +2097,6 @@ class ProductionEngine:
                 )
                 if not reason:
                     reason = "no eligible work"
-            current = self.state_manager.state(machine_id)
-            if current is MachineState.MAINTENANCE:
-                continue
-            if current is MachineState.FAULT and fault_state is not None:
-                continue
             self._transition(machine_id, target, reason)
 
     def _has_waiting_jobs(self, machine_id: str) -> bool:
@@ -1962,6 +2153,9 @@ class ProductionEngine:
         return (
             machine_id in self._machine_pause_requested
             or bool(self._machine_fault_holds.get(machine_id))
+            or machine_id in self._maintenance_requests
+            or self.state_manager.state(machine_id)
+            in (MachineState.MAINTENANCE, MachineState.FAULT)
         )
 
     def _fault_hold_state(self, machine_id: str) -> Optional[MachineState]:
@@ -1990,7 +2184,19 @@ class ProductionEngine:
         self._persist_engine_state()
         self._record_event("production.stopped", {"reason": reason})
         for machine_id in self._runtimes:
-            target = self._fault_hold_state(machine_id) or MachineState.STOPPED
+            current_state = self.state_manager.state(machine_id)
+            target = self._fault_hold_state(machine_id)
+            if target is None:
+                target = (
+                    MachineState.MAINTENANCE
+                    if machine_id in self._maintenance_requests
+                    else (
+                        current_state
+                        if current_state
+                        in (MachineState.MAINTENANCE, MachineState.FAULT)
+                        else MachineState.STOPPED
+                    )
+                )
             self._transition(machine_id, target, reason)
 
     def _transition(

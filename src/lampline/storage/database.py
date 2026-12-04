@@ -26,8 +26,9 @@ from lampline.core.models import (
 )
 
 
-SCHEMA_VERSION = 5
-DEFAULT_DATABASE_PATH = Path("data") / "lampline.db"
+SCHEMA_VERSION = 6
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "cmms-production.db"
 BUSY_TIMEOUT_SECONDS = 5.0
 
 _SCHEMA = (
@@ -464,6 +465,14 @@ _MIGRATION_5 = (
     """,
 )
 
+_MIGRATION_6 = (
+    """
+    ALTER TABLE fault_records
+    ADD COLUMN requires_maintenance INTEGER NOT NULL DEFAULT 0
+        CHECK (requires_maintenance IN (0, 1))
+    """,
+)
+
 
 def _serialize_timestamp(value: datetime) -> str:
     """Serialize an aware datetime as a normalized UTC ISO 8601 value."""
@@ -557,6 +566,11 @@ class Database:
                     for statement in _MIGRATION_5:
                         connection.execute(statement)
                     connection.execute("PRAGMA user_version = 5")
+                    version = 5
+                if version < 6:
+                    for statement in _MIGRATION_6:
+                        connection.execute(statement)
+                    connection.execute("PRAGMA user_version = 6")
         except Exception:
             connection.close()
             raise
@@ -661,6 +675,7 @@ class Database:
             code=row["code"],
             machine_id=row["machine_id"],
             timestamp=_parse_timestamp(row["timestamp"]),
+            requires_maintenance=bool(row["requires_maintenance"]),
         )
 
     @staticmethod
@@ -919,8 +934,9 @@ class Database:
             connection.execute(
                 """
                 INSERT INTO fault_records
-                    (fault_id, severity, description, code, machine_id, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (fault_id, severity, description, code, machine_id, timestamp,
+                     requires_maintenance)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fault.fault_id,
@@ -929,6 +945,7 @@ class Database:
                     fault.code,
                     fault.machine_id,
                     _serialize_timestamp(fault.timestamp),
+                    int(fault.requires_maintenance),
                 ),
             )
 
@@ -962,7 +979,7 @@ class Database:
                 """
                 UPDATE fault_records
                 SET severity = ?, description = ?, code = ?, machine_id = ?,
-                    timestamp = ?
+                    timestamp = ?, requires_maintenance = ?
                 WHERE fault_id = ?
                 """,
                 (
@@ -971,6 +988,7 @@ class Database:
                     fault.code,
                     fault.machine_id,
                     _serialize_timestamp(fault.timestamp),
+                    int(fault.requires_maintenance),
                     fault.fault_id,
                 ),
             )
@@ -1014,4 +1032,49 @@ class Database:
             parameters = (limit,)
         with self.read_connection() as connection:
             rows = connection.execute(query, parameters).fetchall()
+        return [self._event_from_row(row) for row in rows]
+
+    def list_events_after(
+        self,
+        timestamp: Optional[datetime],
+        event_id: Optional[str],
+        *,
+        limit: int = 500,
+    ) -> list[FactoryEvent]:
+        """Read events in durable insertion order after the last stored event."""
+
+        if (timestamp is None) != (event_id is None):
+            raise ValueError("event cursor timestamp and ID must be supplied together")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("event batch limit must be a positive integer")
+        with self.read_connection() as connection:
+            if timestamp is None:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM factory_events
+                    ORDER BY rowid LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            else:
+                cursor_row = connection.execute(
+                    "SELECT rowid FROM factory_events WHERE event_id = ?",
+                    (event_id,),
+                ).fetchone()
+                if cursor_row is None:
+                    rows = connection.execute(
+                        """
+                        SELECT * FROM factory_events
+                        WHERE timestamp >= ? ORDER BY rowid LIMIT ?
+                        """,
+                        (_serialize_timestamp(timestamp), limit),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT * FROM factory_events
+                        WHERE rowid > ? ORDER BY rowid LIMIT ?
+                        """,
+                        (cursor_row["rowid"], limit),
+                    ).fetchall()
         return [self._event_from_row(row) for row in rows]

@@ -145,12 +145,15 @@ class Fault:
     code: str = ""
     machine_id: Optional[str] = None
     timestamp: datetime = field(default_factory=_utc_now)
+    requires_maintenance: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.severity, str):
             self.severity = FaultSeverity(self.severity)
         if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
             raise ValueError("timestamp must be timezone-aware")
+        if not isinstance(self.requires_maintenance, bool):
+            raise ValueError("requires_maintenance must be a bool")
 
     @property
     def id(self) -> str:

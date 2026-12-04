@@ -342,6 +342,21 @@ class MachineRuntime:
                 job.status = RuntimeJobStatus.QUEUED
         return self.activate_available()
 
+    def resume_maintenance_operations(self) -> tuple[RuntimeJob, ...]:
+        """Resume only paused, partially completed operations under an interlock."""
+
+        resumed: list[RuntimeJob] = []
+        for job in self._jobs.values():
+            if (
+                job.status is RuntimeJobStatus.PAUSED
+                and job.current_operation is not None
+                and job.operation_elapsed_seconds > 0
+            ):
+                job.stop_after_operation = True
+                job.status = RuntimeJobStatus.RUNNING
+                resumed.append(job)
+        return tuple(resumed)
+
     def set_capacity(self, capacity: int) -> None:
         """Update capacity without interrupting jobs already in progress."""
 
