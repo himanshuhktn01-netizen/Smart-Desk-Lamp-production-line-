@@ -582,8 +582,29 @@ class HMIWorker(QObject):
             lamp["shipping_information"] = json.loads(
                 lamp.pop("shipping_information_json")
             )
+        engine_status = engine.status.value
+        demo_run = (
+            services.demo_production.snapshot()
+            if services.demo_production is not None
+            else {
+                "run_id": None,
+                "status": "NOT_STARTED",
+                "order_count": 0,
+                "completed_order_count": 0,
+                "lamp_quantity": 0,
+                "completed_lamp_count": 0,
+                "orders": [],
+            }
+        )
+        production_state = (
+            "COMPLETED"
+            if engine_status == EngineStatus.STOPPED.value
+            and demo_run.get("status") == "COMPLETED"
+            else engine_status
+        )
         snapshot = {
-            "engine_status": engine.status.value,
+            "engine_status": engine_status,
+            "production_state": production_state,
             "simulation_time": engine.simulation_time_seconds,
             "output_count": engine.actual_output_count(),
             "pacing": {
@@ -609,19 +630,7 @@ class HMIWorker(QObject):
             "faults": faults,
             "fault_history": fault_history,
             "active_fault_count": active_fault_count,
-            "demo_run": (
-                services.demo_production.snapshot()
-                if services.demo_production is not None
-                else {
-                    "run_id": None,
-                    "status": "NOT_STARTED",
-                    "order_count": 0,
-                    "completed_order_count": 0,
-                    "lamp_quantity": 0,
-                    "completed_lamp_count": 0,
-                    "orders": [],
-                }
-            ),
+            "demo_run": demo_run,
         }
         pending_count = (
             0

@@ -262,12 +262,19 @@ class MainWindow(QMainWindow):
         if not isinstance(snapshot, dict):
             return
         self._last_snapshot = snapshot
-        self.engine_status_label.setText(str(snapshot.get("engine_status", "Unknown")))
+        engine_status = str(snapshot.get("engine_status", "Unknown"))
+        displayed_status = engine_status
+        if (
+            engine_status == "STOPPED"
+            and snapshot.get("production_state") == "COMPLETED"
+        ):
+            displayed_status = "COMPLETED"
+        self.engine_status_label.setText(displayed_status)
         for page in self._pages:
             updater = getattr(page, "update_snapshot", None)
             if callable(updater):
                 updater(snapshot)
-        self._update_control_availability(str(snapshot.get("engine_status", "")))
+        self._update_control_availability(engine_status)
         if self._fault_dialog is not None:
             self._fault_dialog.update_faults(
                 snapshot.get("faults", ()),

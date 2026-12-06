@@ -56,9 +56,12 @@ import runpy
 import sys
 from pathlib import Path
 
-repository, entrypoint, database_path, expected_buffer = sys.argv[1:]
+repository, entrypoint, database_path, expected_buffer, expected_project_database = (
+    sys.argv[1:]
+)
 sys.path[:0] = [repository, str(Path(repository) / "src")]
-runpy.run_path(entrypoint, run_name="hmi_env_test")
+launcher = runpy.run_path(entrypoint, run_name="hmi_env_test")
+assert launcher["DATABASE_PATH"] == Path(expected_project_database)
 
 from HMI.workers import create_runtime_services
 
@@ -95,6 +98,7 @@ finally:
             str(launcher),
             str(tmp_path / "production.db"),
             str(buffer_path),
+            str(launch_root / "data" / "e10-production.db"),
         ],
         cwd=working_directory,
         env=child_env,
@@ -305,9 +309,22 @@ def test_recovery_page_and_line_status_show_pending_operator_action(
     assert not window.start_button.isEnabled()
     page = window._pages[7]
     assert page.status_label.text().startswith("RECOVERY REQUIRED")
+    assert "could not be recovered automatically" in page.status_label.text()
     assert page.table.rowCount() == 1
     assert page.table.item(0, 0).text() == "M05 — Final Assembly"
     assert page.table.cellWidget(0, 8).text() == "Inspect & Resume"
+    snapshot.update(
+        {
+            "engine_status": "RUNNING",
+            "recovery_required": False,
+            "recovery_items": [],
+        }
+    )
+    window._on_snapshot(snapshot)
+    assert window.engine_status_label.text() == "RUNNING"
+    assert not window.start_button.isEnabled()
+    assert window.stop_button.isEnabled()
+    assert page.status_label.text() == "No unresolved interrupted work."
     window.close()
 
 
@@ -385,6 +402,11 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     window = MainWindow(partial(create_runtime_services, database_path))
     window.show()
     assert wait_until(application, lambda: window._last_snapshot is not None)
+    assert window._last_snapshot["engine_status"] == "STOPPED"
+    assert all(
+        machine["state"] == "Idle" and machine["job"] is None
+        for machine in window._last_snapshot["machines"]
+    )
     assert not window.error_banner.isVisible()
     assert window._last_snapshot["faults"] == ()
     machine_by_id = {
@@ -404,6 +426,75 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     window.close()
     assert database_path.exists()
     assert not window.worker_thread.isRunning()
+
+
+def test_opening_hmi_does_not_resume_interrupted_production(
+    application: QApplication,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("E10_ENABLED", "false")
+    database_path = tmp_path / "interrupted-startup.db"
+    initial = create_runtime_services(database_path)
+    initial.engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"carrier": "startup recovery test"},
+    )
+    initial.engine.start()
+    initial.engine.advance(0.1)
+    initial.database.close()
+
+    window = MainWindow(partial(create_runtime_services, database_path))
+    window.show()
+    assert wait_until(
+        application,
+        lambda: window._last_snapshot is not None
+        and window._last_snapshot["engine_status"] == "RECOVERY REQUIRED",
+    )
+    assert not window.start_button.isEnabled()
+    assert all(
+        machine["state"] != "Running"
+        for machine in window._last_snapshot["machines"]
+    )
+    with Database(database_path) as database:
+        with database.read_connection() as connection:
+            assert connection.execute(
+                "SELECT COUNT(*) FROM machine_runtime_jobs WHERE status = 'RUNNING'"
+            ).fetchone()[0] == 0
+            assert connection.execute(
+                "SELECT COUNT(*) FROM machine_interruption_records "
+                "WHERE resolved_at IS NULL"
+            ).fetchone()[0] == 4
+            assert connection.execute(
+                "SELECT COUNT(*) FROM production_orders"
+            ).fetchone()[0] == 1
+    window.close()
+    assert not window.worker_thread.isRunning()
+
+
+def test_completed_run_status_does_not_change_engine_control_state(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    window = MainWindow(
+        partial(create_runtime_services, tmp_path / "completed-status.db")
+    )
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    snapshot = dict(window._last_snapshot)
+    snapshot.update(
+        {
+            "engine_status": "STOPPED",
+            "production_state": "COMPLETED",
+        }
+    )
+
+    window._on_snapshot(snapshot)
+
+    assert window.engine_status_label.text() == "COMPLETED"
+    assert window.start_button.isEnabled()
+    assert not window.stop_button.isEnabled()
+    window.close()
 
 
 def test_hmi_start_creates_basic_demo_demand_and_graceful_stop_closes_cleanly(
@@ -430,6 +521,23 @@ def test_hmi_start_creates_basic_demo_demand_and_graceful_stop_closes_cleanly(
         order["variant"] for order in window._last_snapshot["orders"]
     } == {LampVariant.BASIC.value}
 
+    def component_machines_are_processing() -> bool:
+        snapshot = window._last_snapshot
+        if snapshot is None:
+            return False
+        machines = {
+            machine["machine_id"]: machine for machine in snapshot["machines"]
+        }
+        return all(
+            machines[machine_id]["state"] == "Running"
+            and machines[machine_id]["job"] is not None
+            and machines[machine_id]["job"]["status"] == "RUNNING"
+            and machines[machine_id]["operation_elapsed_seconds"] > 0
+            for machine_id in ("M01", "M02", "M03", "M04")
+        )
+
+    assert wait_until(application, component_machines_are_processing, timeout=8.0)
+    assert not window.start_button.isEnabled()
     window.navigate_to(1)
     production_line = window._pages[1]
     assert production_line.table is not None
@@ -439,6 +547,9 @@ def test_hmi_start_creates_basic_demo_demand_and_graceful_stop_closes_cleanly(
         and production_line.table.rowCount() == 10,
     )
     assert production_line.demo_progress_label.text().endswith("0/25")
+    for card in production_line.component_cards.values():
+        assert card.progress_bar.isVisible()
+        assert card.progress_bar.value() > 0
 
     window.stop_button.click()
     assert wait_until(
@@ -446,6 +557,7 @@ def test_hmi_start_creates_basic_demo_demand_and_graceful_stop_closes_cleanly(
         lambda: window._last_snapshot["engine_status"] == "STOPPED",
         timeout=6.0,
     )
+    assert window.start_button.isEnabled()
     window.close()
     assert not window.worker_thread.isRunning()
 

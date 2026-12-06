@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -262,6 +263,7 @@ class ProductionEngine:
         }
         self._machine_fault_holds: dict[str, dict[str, FaultSeverity]] = {}
         self._block_reasons: dict[str, str] = {}
+        self._completed_order_ids: set[str] = set()
         self._initialize_engine_state()
         if self._status is EngineStatus.HELD:
             self._machine_pause_requested.clear()
@@ -281,6 +283,7 @@ class ProductionEngine:
                 ] = fault.severity
         self._recover_unclean_run()
         self._load_runtime_jobs()
+        self._record_interrupted_restart_review()
 
     def _validate_service_databases(self) -> None:
         for name, service in (
@@ -421,6 +424,191 @@ class ProductionEngine:
             else EngineStatus.STOPPED
         )
         self._refresh_machine_states()
+
+    def _record_interrupted_restart_review(self) -> None:
+        """Audit restart checkpoints without resuming work before operator approval."""
+
+        now = self._now()
+        with self.database.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT interruptions.interruption_id, interruptions.job_id,
+                    interruptions.order_id AS interruption_order_id,
+                    interruptions.machine_id AS interruption_machine_id,
+                    interruptions.subject_id AS interruption_subject_id,
+                    interruptions.operation_index AS interruption_operation_index,
+                    interruptions.operation_elapsed_seconds
+                        AS interruption_operation_elapsed_seconds,
+                    interruptions.total_elapsed_seconds
+                        AS interruption_total_elapsed_seconds,
+                    interruptions.operation_name, interruptions.reason,
+                    interruptions.fault_id, jobs.*, orders.status AS order_status
+                FROM machine_interruption_records AS interruptions
+                JOIN machine_runtime_jobs AS jobs
+                    ON jobs.job_id = interruptions.job_id
+                JOIN production_orders AS orders
+                    ON orders.order_id = jobs.order_id
+                WHERE interruptions.resolved_at IS NULL
+                    AND interruptions.fault_id IS NULL
+                    AND lower(interruptions.reason) LIKE
+                        'engine restarted while work was active%'
+                    AND EXISTS (
+                        SELECT 1 FROM factory_events AS restart_events
+                        WHERE restart_events.event_type =
+                            'machine.process_restart_interrupted'
+                            AND json_extract(
+                                restart_events.details_json, '$.interruption_id'
+                            ) = interruptions.interruption_id
+                    )
+                ORDER BY interruptions.interrupted_at, interruptions.interruption_id
+                """
+            ).fetchall()
+            for row in rows:
+                progress = {}
+                for key in (
+                    "operation_index",
+                    "operation_elapsed_seconds",
+                    "total_elapsed_seconds",
+                ):
+                    value = row[key]
+                    progress[key] = (
+                        value
+                        if isinstance(value, (int, float))
+                        and math.isfinite(float(value))
+                        else repr(value)
+                    )
+                block_reason: str | None = None
+                if row["status"] != RuntimeJobStatus.INTERRUPTED.value:
+                    block_reason = "runtime job is not marked INTERRUPTED"
+                elif (
+                    row["order_id"] != row["interruption_order_id"]
+                    or row["machine_id"] != row["interruption_machine_id"]
+                    or row["subject_id"] != row["interruption_subject_id"]
+                    or row["operation_index"]
+                    != row["interruption_operation_index"]
+                    or row["operation_elapsed_seconds"]
+                    != row["interruption_operation_elapsed_seconds"]
+                    or row["total_elapsed_seconds"]
+                    != row["interruption_total_elapsed_seconds"]
+                ):
+                    block_reason = (
+                        "persisted runtime checkpoint conflicts with interruption snapshot"
+                    )
+                elif row["order_status"] in {"ABORTED", "CANCELLED", "SCRAPPED"}:
+                    block_reason = "production order is terminal and cannot be resumed"
+                else:
+                    unresolved_count = int(
+                        connection.execute(
+                            """
+                            SELECT COUNT(*) FROM machine_interruption_records
+                            WHERE job_id = ? AND resolved_at IS NULL
+                            """,
+                            (row["job_id"],),
+                        ).fetchone()[0]
+                    )
+                    if unresolved_count != 1:
+                        block_reason = (
+                            "job has multiple unresolved interruption records"
+                        )
+                    elif self._machine_is_held(row["machine_id"]):
+                        block_reason = (
+                            "machine is paused or held by an active safety interlock"
+                        )
+                    elif row["subject_id"] is None:
+                        block_reason = "runtime job has no persisted production subject"
+                    else:
+                        station = self.configuration.station(row["machine_id"])
+                        if station is None:
+                            block_reason = "persisted job refers to an unknown machine"
+                        elif (
+                            not isinstance(row["operation_index"], int)
+                            or not 0
+                            <= row["operation_index"]
+                            <= len(station.operations)
+                        ):
+                            block_reason = (
+                                "persisted operation checkpoint is outside configured operations"
+                            )
+                        else:
+                            expected_operation_name = (
+                                "Cycle complete; handoff recovery required"
+                                if row["operation_index"] == len(station.operations)
+                                else station.operations[row["operation_index"]].name
+                            )
+                            if row["operation_name"] != expected_operation_name:
+                                block_reason = (
+                                    "interruption operation name conflicts with "
+                                    "the configured checkpoint"
+                                )
+                        expected_machine = {
+                            JobKind.ASSEMBLY: self.configuration.assembly_machine_id,
+                            JobKind.FINAL_TEST: self.configuration.testing_machine_id,
+                            JobKind.PACKAGING: self.configuration.packaging_machine_id,
+                        }.get(JobKind(row["job_type"]))
+                        if row["job_type"] == JobKind.COMPONENT.value:
+                            route = next(
+                                (
+                                    route
+                                    for route in self.configuration.component_routes
+                                    if route.component.value == row["component_type"]
+                                ),
+                                None,
+                            )
+                            expected_machine = (
+                                None if route is None else route.machine_id
+                            )
+                        if (
+                            block_reason is None
+                            and expected_machine != row["machine_id"]
+                        ):
+                            block_reason = (
+                                "persisted job type or component route does not match "
+                                "its configured machine"
+                            )
+
+                if block_reason is None:
+                    try:
+                        self._runtime_job_from_row(
+                            row, status=RuntimeJobStatus.INTERRUPTED
+                        )
+                    except (TypeError, ValueError, KeyError) as error:
+                        block_reason = f"persisted checkpoint is invalid: {error}"
+
+                recovery_result = (
+                    "BLOCKED" if block_reason is not None else "REQUIRES_OPERATOR"
+                )
+                reason = (
+                    block_reason
+                    if block_reason is not None
+                    else "validated restart checkpoint; operator approval is required"
+                )
+                previous_event = connection.execute(
+                    """
+                    SELECT 1 FROM factory_events
+                    WHERE event_type = 'machine.interruption_startup_review'
+                        AND json_extract(details_json, '$.interruption_id') = ?
+                        AND json_extract(details_json, '$.recovery_result') = ?
+                        AND json_extract(details_json, '$.reason') = ?
+                    LIMIT 1
+                    """,
+                    (row["interruption_id"], recovery_result, reason),
+                ).fetchone()
+                if previous_event is None:
+                    self._insert_event(
+                        connection,
+                        FactoryEvent(
+                            timestamp=now,
+                            event_type="machine.interruption_startup_review",
+                            details={
+                                "interruption_id": row["interruption_id"],
+                                "job_id": row["job_id"],
+                                "machine_id": row["machine_id"],
+                                "previous_progress": progress,
+                                "recovery_result": recovery_result,
+                                "reason": reason,
+                            },
+                        ),
+                    )
 
     def _load_runtime_jobs(self) -> None:
         terminal = (
@@ -627,8 +815,8 @@ class ProductionEngine:
             shipping_information=json.loads(row["shipping_information_json"]),
         )
 
-    def start(self) -> None:
-        """Start eligible queued work and resume work stopped at op boundaries."""
+    def start(self, *, completed_order_ids: Iterable[str] = ()) -> None:
+        """Start eligible work while keeping completed historical demand inactive."""
 
         if self._status is EngineStatus.RUNNING:
             return
@@ -638,6 +826,7 @@ class ProductionEngine:
             )
         if self._status is not EngineStatus.STOPPED:
             raise RuntimeError(f"cannot start production from {self._status.value}")
+        self._completed_order_ids = set(completed_order_ids)
         self._machine_pause_requested.clear()
         for machine_id, runtime in self._runtimes.items():
             if machine_id in self._machine_fault_holds:
@@ -1904,7 +2093,10 @@ class ProductionEngine:
             if runtime.available_capacity == 0:
                 break
             order_id = row["order_id"]
-            if order_id in blocked_orders:
+            if (
+                order_id in blocked_orders
+                or order_id in self._completed_order_ids
+            ):
                 continue
             if not self._pacing.may_release_m05():
                 self._block_reasons[self.configuration.assembly_machine_id] = (
@@ -2020,6 +2212,8 @@ class ProductionEngine:
             ).fetchall()
         for row in rows:
             order_id = row["order_id"]
+            if order_id in self._completed_order_ids:
+                continue
             with self.database.read_connection() as connection:
                 completed = {
                     item["component_type"]
@@ -2269,7 +2463,11 @@ class ProductionEngine:
                     ProductionOrderStatus.WAITING_COMPONENTS.value,
                 ),
             ).fetchall()
-        if not any(row["order_id"] not in blocked_orders for row in rows):
+        if not any(
+            row["order_id"] not in blocked_orders
+            and row["order_id"] not in self._completed_order_ids
+            for row in rows
+        ):
             return None
         if self._pacing.last_m05_release_seconds is None:
             return 0.0

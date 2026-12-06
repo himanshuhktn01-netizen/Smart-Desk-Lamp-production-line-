@@ -1,5 +1,6 @@
 """Deterministic machine, pacing, controls, and production-flow tests."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -455,6 +456,251 @@ def test_graceful_stop_finishes_current_operation_and_force_stop_records_work(da
     assert len(engine.interruptions()) == 4
     assert [fault.code for fault in database.list_faults()] == ["TEST-FAULT"]
     assert engine.get_order(order_id) is not None
+
+
+def test_unexpected_restart_requires_approval_before_resuming_multiple_jobs(tmp_path):
+    path = tmp_path / "operator-recovery.db"
+    database = Database(path)
+    engine = engine_for(database)
+    configure_materials(engine)
+    engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"carrier": "Recovery test"},
+    )
+    engine.start()
+    engine.advance(0.1)
+    with database.read_connection() as connection:
+        before = connection.execute(
+            """
+            SELECT job_id, operation_index, operation_elapsed_seconds,
+                   total_elapsed_seconds
+            FROM machine_runtime_jobs
+            WHERE status = 'RUNNING'
+            ORDER BY job_id
+            """
+        ).fetchall()
+    assert len(before) == 4
+    expected_progress = {
+        row["job_id"]: (
+            row["operation_index"],
+            row["operation_elapsed_seconds"],
+            row["total_elapsed_seconds"],
+        )
+        for row in before
+    }
+    database.close()
+
+    for restart_number in range(2):
+        database = Database(path)
+        restored = engine_for(database)
+        assert restored.status is EngineStatus.RECOVERY_REQUIRED
+        pending = restored.interruption_recovery_items()
+        assert len(pending) == 4
+        with database.read_connection() as connection:
+            jobs = connection.execute(
+                "SELECT job_id, status FROM machine_runtime_jobs ORDER BY job_id"
+            ).fetchall()
+            events = connection.execute(
+                """
+                SELECT details_json FROM factory_events
+                WHERE event_type = 'machine.interruption_startup_review'
+                ORDER BY timestamp, event_id
+                """
+            ).fetchall()
+            automatic_resumes = connection.execute(
+                """
+                SELECT COUNT(*) FROM factory_events
+                WHERE event_type = 'machine.interruption_auto_recovery'
+                    AND json_extract(details_json, '$.recovery_result') = 'RESUMED'
+                """
+            ).fetchone()[0]
+            order_count = connection.execute(
+                "SELECT COUNT(*) FROM production_orders"
+            ).fetchone()[0]
+        assert len(jobs) == 4
+        assert {row["job_id"] for row in jobs} == set(expected_progress)
+        assert all(
+            row["status"] == RuntimeJobStatus.INTERRUPTED.value for row in jobs
+        )
+        assert order_count == 1
+        assert automatic_resumes == 0
+        recovery_events = [json.loads(row["details_json"]) for row in events]
+        assert len(recovery_events) == len(expected_progress) * (restart_number + 1)
+        latest = {
+            event["job_id"]: event
+            for event in recovery_events[-len(expected_progress) :]
+        }
+        for job_id, previous_progress in expected_progress.items():
+            event = latest[job_id]
+            assert event["machine_id"] in {"M01", "M02", "M03", "M04"}
+            assert event["previous_progress"] == {
+                "operation_index": previous_progress[0],
+                "operation_elapsed_seconds": previous_progress[1],
+                "total_elapsed_seconds": previous_progress[2],
+            }
+            assert event["recovery_result"] == "REQUIRES_OPERATOR"
+        if restart_number == 0:
+            database.close()
+            database = Database(path)
+            restored = engine_for(database)
+            assert restored.status is EngineStatus.RECOVERY_REQUIRED
+            assert len(restored.interruption_recovery_items()) == 4
+            with database.read_connection() as connection:
+                assert connection.execute(
+                    "SELECT COUNT(*) FROM factory_events "
+                    "WHERE event_type = 'machine.interruption_startup_review'"
+                ).fetchone()[0] == 4
+                assert connection.execute(
+                    "SELECT COUNT(*) FROM machine_runtime_jobs "
+                    "WHERE status = 'RUNNING'"
+                ).fetchone()[0] == 0
+            pending = restored.interruption_recovery_items()
+        assert restored.status is EngineStatus.RECOVERY_REQUIRED
+        for item in pending:
+            restored.resolve_interruption(
+                item.interruption_id,
+                approved=True,
+                operator_id="test-operator",
+                inspection_notes="Inspected the persisted checkpoint before resuming.",
+            )
+        assert restored.status is EngineStatus.RUNNING
+        database.close()
+
+
+def test_unexpected_restart_with_conflicting_checkpoint_stays_blocked(database):
+    engine = engine_for(database)
+    (order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"carrier": "Recovery test"},
+    )
+    station = PRODUCTION_CONFIGURATION.station("M06")
+    assert station is not None
+    job = RuntimeJob(
+        job_id="recovery-checkpoint-conflict",
+        order_id=order_id,
+        machine_id="M06",
+        kind=JobKind.FINAL_TEST,
+        operations=station.operations,
+        subject_id="recovery-lamp",
+        status=RuntimeJobStatus.RUNNING,
+        operation_elapsed_seconds=1.0,
+        total_elapsed_seconds=1.0,
+        created_at=engine._now(),
+    )
+    interrupted_at = engine._now()
+    with database.transaction() as connection:
+        engine._insert_job(connection, job, interrupted_at)
+        connection.execute(
+            """
+            UPDATE machine_runtime_jobs SET status = 'INTERRUPTED'
+            WHERE job_id = ?
+            """,
+            (job.job_id,),
+        )
+        connection.execute(
+            """
+            UPDATE engine_runtime_state SET status = 'RUNNING'
+            WHERE singleton_id = 1
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO machine_interruption_records
+                (interruption_id, job_id, order_id, machine_id, subject_id,
+                 operation_index, operation_name, operation_elapsed_seconds,
+                 total_elapsed_seconds, interrupted_at, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "recovery-checkpoint-conflict-interruption",
+                job.job_id,
+                order_id,
+                "M06",
+                "recovery-lamp",
+                0,
+                station.operations[0].name,
+                1.0,
+                2.0,
+                interrupted_at.isoformat(),
+                "engine restarted while work was active; inspection required",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO factory_events (event_id, timestamp, event_type, details_json)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                "recovery-checkpoint-conflict-event",
+                interrupted_at.isoformat(),
+                "machine.process_restart_interrupted",
+                json.dumps(
+                    {
+                        "interruption_id":
+                            "recovery-checkpoint-conflict-interruption",
+                        "job_id": job.job_id,
+                    }
+                ),
+            ),
+        )
+
+    restored = engine_for(database)
+    assert restored.status is EngineStatus.RECOVERY_REQUIRED
+    assert restored.machine_jobs("M06") == ()
+    interruption = restored.interruptions(unresolved_only=True)
+    assert len(interruption) == 1
+    with database.read_connection() as connection:
+        job_status = connection.execute(
+            "SELECT status FROM machine_runtime_jobs WHERE job_id = ?",
+            (job.job_id,),
+        ).fetchone()["status"]
+        event = connection.execute(
+            """
+            SELECT details_json FROM factory_events
+            WHERE event_type = 'machine.interruption_startup_review'
+            """
+        ).fetchone()
+    assert job_status == RuntimeJobStatus.INTERRUPTED.value
+    details = json.loads(event["details_json"])
+    assert details["job_id"] == job.job_id
+    assert details["machine_id"] == "M06"
+    assert details["recovery_result"] == "BLOCKED"
+    assert "conflicts with interruption snapshot" in details["reason"]
+
+
+def test_force_stop_interruptions_are_not_automatically_resumed(tmp_path):
+    path = tmp_path / "force-stop-recovery.db"
+    database = Database(path)
+    engine = engine_for(database)
+    engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"carrier": "Recovery test"},
+    )
+    engine.start()
+    engine.advance(0.1)
+    interrupted = engine.force_stop("operator requested force stop")
+    assert interrupted
+    job_ids = {item.job_id for item in interrupted}
+    database.close()
+
+    database = Database(path)
+    restored = engine_for(database)
+    assert restored.status is EngineStatus.RECOVERY_REQUIRED
+    assert {item.job_id for item in restored.interruptions(unresolved_only=True)} == job_ids
+    with database.read_connection() as connection:
+        assert connection.execute(
+            """
+            SELECT COUNT(*) FROM factory_events
+            WHERE event_type = 'machine.interruption_auto_recovery'
+            """
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            """
+            SELECT COUNT(*) FROM machine_runtime_jobs
+            WHERE status = 'RUNNING' OR status = 'QUEUED'
+            """
+        ).fetchone()[0] == 0
+    database.close()
 
 
 def test_individual_pause_finishes_operation_and_runtime_persists_on_reopen(tmp_path):

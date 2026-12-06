@@ -22,6 +22,8 @@ from HMI.styles import apply_industrial_theme
 from HMI.workers import create_runtime_services
 from lampline.storage.database import DEFAULT_DATABASE_PATH
 
+DATABASE_PATH = (PROJECT_ROOT / DEFAULT_DATABASE_PATH).resolve()
+
 
 def main(argv: list[str] | None = None) -> int:
     """Create the application and launch the worker-backed operator window."""
@@ -29,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     application = QApplication(argv if argv is not None else sys.argv)
     application.setApplicationName("Smart Lamp Production Line HMI")
     apply_industrial_theme(application)
-    window = MainWindow(partial(create_runtime_services, DEFAULT_DATABASE_PATH))
+    window = MainWindow(partial(create_runtime_services, DATABASE_PATH))
     application.aboutToQuit.connect(window.shutdown)
     window.show()
     return application.exec()

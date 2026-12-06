@@ -7,7 +7,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from lampline.core.engine import EngineStatus, ProductionEngine, ProductionOrder
-from lampline.core.models import LampVariant
+from lampline.core.models import ComponentType, LampVariant
 from lampline.production.assembly import assembly_bom_name
 from lampline.production.final_testing import (
     FinalTestOutcome,
@@ -48,7 +48,9 @@ class BasicLampDemoProduction:
                 "recovery required: inspect and resolve interrupted work before starting the demo"
             )
         if self.engine.status is not EngineStatus.STOPPED:
-            self.engine.start()
+            self.engine.start(
+                completed_order_ids=self._completed_demo_order_ids()
+            )
 
         latest = self._latest_run()
         if latest is None or self._is_complete(latest):
@@ -60,7 +62,9 @@ class BasicLampDemoProduction:
         self._ensure_demo_configuration()
         self._ensure_material_stock(run_id, groups)
         self._create_missing_orders(run_id, groups)
-        self.engine.start()
+        self.engine.start(
+            completed_order_ids=self._completed_demo_order_ids()
+        )
         return run_id
 
     def tick(self) -> None:
@@ -325,6 +329,25 @@ class BasicLampDemoProduction:
     def _latest_run(
         self,
     ) -> tuple[str, dict[int, _DemoOrderGroup]] | None:
+        runs, run_timestamps = self._load_demo_runs()
+        if not runs:
+            return None
+        latest_run_id = max(runs, key=lambda run_id: run_timestamps[run_id])
+        return latest_run_id, runs[latest_run_id]
+
+    def _completed_demo_order_ids(self) -> set[str]:
+        runs, _ = self._load_demo_runs()
+        return {
+            order.order_id
+            for run_id, groups in runs.items()
+            if self._is_complete((run_id, groups))
+            for group in groups.values()
+            for order in group.engine_orders
+        }
+
+    def _load_demo_runs(
+        self,
+    ) -> tuple[dict[str, dict[int, _DemoOrderGroup]], dict[str, datetime]]:
         runs: dict[str, dict[int, _DemoOrderGroup]] = {}
         run_timestamps: dict[str, datetime] = {}
         for order in self.engine.list_orders():
@@ -359,20 +382,171 @@ class BasicLampDemoProduction:
             group.engine_orders.append(order)
             run_timestamps[run_id] = order.requested_at
 
-        if not runs:
-            return None
-        latest_run_id = max(runs, key=lambda run_id: run_timestamps[run_id])
-        return latest_run_id, runs[latest_run_id]
+        return runs, run_timestamps
 
     def _is_complete(self, run: tuple[str, dict[int, _DemoOrderGroup]]) -> bool:
         _, groups = run
         if set(groups) != set(range(1, DEMO_ORDER_COUNT + 1)):
             return False
-        packaged_counts = self._packaged_counts(groups)
-        return all(
-            len(groups[number].engine_orders) == groups[number].quantity
-            and packaged_counts[number] == groups[number].quantity
-            for number in range(1, DEMO_ORDER_COUNT + 1)
+        if any(
+            len(group.engine_orders) != group.quantity
+            or group.quantity != self._quantity_for_order(order_number)
+            for order_number, group in groups.items()
+        ):
+            return False
+
+        order_ids = [
+            order.order_id
+            for group in groups.values()
+            for order in group.engine_orders
+        ]
+        placeholders = ",".join("?" for _ in order_ids)
+        expected_lamps = sum(group.quantity for group in groups.values())
+        expected_component_types = {component.value for component in ComponentType}
+        expected_jobs = {
+            ("COMPONENT", component_type): expected_lamps
+            for component_type in expected_component_types
+        }
+        expected_jobs.update(
+            {
+                ("ASSEMBLY", None): expected_lamps,
+                ("FINAL_TEST", None): expected_lamps,
+                ("PACKAGING", None): expected_lamps,
+            }
+        )
+
+        with self.engine.database.read_connection() as connection:
+            packaged_lamps = {
+                row["subject_id"]
+                for row in connection.execute(
+                    f"""
+                    SELECT DISTINCT job.subject_id
+                    FROM machine_runtime_jobs AS job
+                    JOIN packaging_records AS package
+                        ON package.lamp_id = job.subject_id
+                    WHERE job.order_id IN ({placeholders})
+                        AND job.job_type = 'PACKAGING'
+                        AND job.status = 'COMPLETED'
+                    """,
+                    order_ids,
+                ).fetchall()
+            }
+            if len(packaged_lamps) != expected_lamps:
+                return False
+
+            job_rows = connection.execute(
+                f"""
+                SELECT job_type, component_type, COUNT(*) AS job_count,
+                    COUNT(DISTINCT subject_id) AS subject_count,
+                    SUM(CASE WHEN status != 'COMPLETED' THEN 1 ELSE 0 END)
+                        AS unfinished_count
+                FROM machine_runtime_jobs
+                WHERE order_id IN ({placeholders})
+                GROUP BY job_type, component_type
+                """,
+                order_ids,
+            ).fetchall()
+            actual_jobs = {
+                (row["job_type"], row["component_type"]): row
+                for row in job_rows
+            }
+            if set(actual_jobs) != set(expected_jobs):
+                return False
+            for key, expected_count in expected_jobs.items():
+                row = actual_jobs[key]
+                if (
+                    row["job_count"] != expected_count
+                    or row["subject_count"] != expected_count
+                    or row["unfinished_count"] != 0
+                ):
+                    return False
+
+            approved_components = {
+                row["component_type"]: int(row["batch_count"])
+                for row in connection.execute(
+                    f"""
+                    SELECT job.component_type,
+                        COUNT(DISTINCT job.subject_id) AS batch_count
+                    FROM machine_runtime_jobs AS job
+                    JOIN component_quality_inspections AS inspection
+                        ON inspection.component_batch_id = job.subject_id
+                        AND inspection.result = 'PASS'
+                    WHERE job.order_id IN ({placeholders})
+                        AND job.job_type = 'COMPONENT'
+                        AND job.status = 'COMPLETED'
+                    GROUP BY job.component_type
+                    """,
+                    order_ids,
+                ).fetchall()
+            }
+            if approved_components != {
+                component_type: expected_lamps
+                for component_type in expected_component_types
+            }:
+                return False
+
+            assembly_lamps = {
+                row["subject_id"]
+                for row in connection.execute(
+                    f"""
+                    SELECT DISTINCT job.subject_id
+                    FROM machine_runtime_jobs AS job
+                    JOIN assembly_records AS assembly
+                        ON assembly.lamp_id = job.subject_id
+                    WHERE job.order_id IN ({placeholders})
+                        AND job.job_type = 'ASSEMBLY'
+                        AND job.status = 'COMPLETED'
+                    """,
+                    order_ids,
+                ).fetchall()
+            }
+            passing_test_lamps = {
+                row["subject_id"]
+                for row in connection.execute(
+                    f"""
+                    SELECT DISTINCT job.subject_id
+                    FROM machine_runtime_jobs AS job
+                    JOIN final_test_records AS test
+                        ON test.lamp_id = job.subject_id
+                        AND test.outcome = 'PASS'
+                    WHERE job.order_id IN ({placeholders})
+                        AND job.job_type = 'FINAL_TEST'
+                        AND job.status = 'COMPLETED'
+                    """,
+                    order_ids,
+                ).fetchall()
+            }
+            genealogy_rows = connection.execute(
+                f"""
+                SELECT assembly.lamp_id,
+                    COUNT(DISTINCT genealogy.component_type) AS component_count,
+                    COUNT(DISTINCT CASE WHEN inspection.result = 'PASS'
+                        THEN genealogy.component_type END) AS approved_count
+                FROM assembly_records AS assembly
+                JOIN machine_runtime_jobs AS job
+                    ON job.subject_id = assembly.lamp_id
+                    AND job.job_type = 'ASSEMBLY'
+                    AND job.status = 'COMPLETED'
+                LEFT JOIN assembly_component_genealogy AS genealogy
+                    ON genealogy.assembly_id = assembly.assembly_id
+                LEFT JOIN component_quality_inspections AS inspection
+                    ON inspection.component_batch_id = genealogy.component_batch_id
+                WHERE job.order_id IN ({placeholders})
+                GROUP BY assembly.lamp_id
+                """,
+                order_ids,
+            ).fetchall()
+            has_complete_genealogy = {
+                row["lamp_id"]
+                for row in genealogy_rows
+                if row["component_count"] == len(ComponentType)
+                and row["approved_count"] == len(ComponentType)
+            }
+
+        return (
+            assembly_lamps == passing_test_lamps
+            and passing_test_lamps == packaged_lamps
+            and has_complete_genealogy == packaged_lamps
         )
 
     def _packaged_counts(

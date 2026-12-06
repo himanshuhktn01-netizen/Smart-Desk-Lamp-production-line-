@@ -81,8 +81,9 @@ class ProductionRecoveryPage(QWidget):
         recovery_required = bool(snapshot.get("recovery_required", False))
         if recovery_required:
             self.status_label.setText(
-                f"RECOVERY REQUIRED — {len(items)} interrupted job(s) need inspection. "
-                "Production remains paused until each job is reviewed."
+                f"RECOVERY REQUIRED — {len(items)} interrupted job(s) could not be "
+                "recovered automatically. Production remains paused until the blocked "
+                "work is reviewed and resolved."
             )
         else:
             self.status_label.setText("No unresolved interrupted work.")
