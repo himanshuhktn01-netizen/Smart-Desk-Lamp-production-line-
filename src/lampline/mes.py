@@ -317,6 +317,7 @@ class MESService:
         customer_order_id: Optional[str] = None,
         created_at: Optional[datetime] = None,
         demo_run_id: Optional[str] = None,
+        replacement_order_number: Optional[int] = None,
     ) -> CustomerOrder:
         delivery = _aware(requested_delivery_at, "requested delivery date")
         created = _aware(created_at or self._clock(), "order creation date")
@@ -336,6 +337,8 @@ class MESService:
             raise ValueError("is_sample must be boolean")
         if demo_run_id is not None and not is_sample:
             raise ValueError("only a demo order can belong to a demo production run")
+        if replacement_order_number is not None and demo_run_id is None:
+            raise ValueError("a replacement order must belong to a demo production run")
 
         normalized: list[tuple[int, LampVariant, int]] = []
         seen: set[LampVariant] = set()
@@ -380,19 +383,46 @@ class MESService:
                 ).fetchone()
                 if run is None or run["status"] != "ACTIVE":
                     raise ValueError("demo production run is not active")
-                if sum(quantity for _, _, quantity in normalized) not in (2, 3):
-                    raise ValueError(
-                        "automatic demo run orders must contain two or three lamps"
-                    )
                 if run["profile"] == "BASIC_ONLY" and any(
                     variant is not LampVariant.BASIC for _, variant, _ in normalized
                 ):
                     raise ValueError(
                         "Basic-only demo runs can contain only Basic Lamp orders"
                     )
-                if run["generated_order_count"] >= 10:
-                    raise ValueError("demo production run has reached its 10-order limit")
-                demo_order_number = int(run["generated_order_count"]) + 1
+                quantity_total = sum(quantity for _, _, quantity in normalized)
+                if replacement_order_number is not None:
+                    if (
+                        isinstance(replacement_order_number, bool)
+                        or not isinstance(replacement_order_number, int)
+                        or not 1 <= replacement_order_number <= 10
+                    ):
+                        raise ValueError(
+                            "replacement order number must be between 1 and 10"
+                        )
+                    if not 1 <= quantity_total <= 3:
+                        raise ValueError(
+                            "replacement demo orders must contain one to three lamps"
+                        )
+                    occupied_slot = connection.execute(
+                        """
+                        SELECT 1 FROM mes_customer_orders
+                        WHERE demo_run_id = ? AND demo_order_number = ?
+                        """,
+                        (demo_run_id, replacement_order_number),
+                    ).fetchone()
+                    if occupied_slot is not None:
+                        raise ValueError(
+                            "replacement demo order slot is already assigned"
+                        )
+                    demo_order_number = replacement_order_number
+                else:
+                    if quantity_total not in (2, 3):
+                        raise ValueError(
+                            "automatic demo run orders must contain two or three lamps"
+                        )
+                    if run["generated_order_count"] >= 10:
+                        raise ValueError("demo production run has reached its 10-order limit")
+                    demo_order_number = int(run["generated_order_count"]) + 1
             connection.execute(
                 """
                 INSERT INTO mes_customer_orders
@@ -433,18 +463,23 @@ class MESService:
                 {"source": "customer_order_created"},
             )
             if demo_run_id is not None and demo_order_number is not None:
-                connection.execute(
-                    """
-                    UPDATE demo_production_runs
-                    SET generated_order_count = ?, updated_at = ?
-                    WHERE run_id = ? AND status = 'ACTIVE'
-                    """,
-                    (demo_order_number, created.isoformat(), demo_run_id),
-                )
+                if replacement_order_number is None:
+                    connection.execute(
+                        """
+                        UPDATE demo_production_runs
+                        SET generated_order_count = ?, updated_at = ?
+                        WHERE run_id = ? AND status = 'ACTIVE'
+                        """,
+                        (demo_order_number, created.isoformat(), demo_run_id),
+                    )
                 event_type = (
-                    "mes.demo_order_created"
-                    if demo_order_number == 1
-                    else "mes.next_demo_order_created"
+                    "mes.demo_replacement_order_created"
+                    if replacement_order_number is not None
+                    else (
+                        "mes.demo_order_created"
+                        if demo_order_number == 1
+                        else "mes.next_demo_order_created"
+                    )
                 )
                 connection.execute(
                     """
@@ -460,7 +495,11 @@ class MESService:
                                 "customer_order_id": identifier,
                                 "run_id": demo_run_id,
                                 "run_order_number": demo_order_number,
-                                "generated_order_count": demo_order_number,
+                                "generated_order_count": int(
+                                    run["generated_order_count"]
+                                    if replacement_order_number is not None
+                                    else demo_order_number
+                                ),
                                 "order_limit": 10,
                                 "lamp_quantity": sum(
                                     quantity for _, _, quantity in normalized
@@ -472,7 +511,10 @@ class MESService:
                         ),
                     ),
                 )
-                if demo_order_number == 10:
+                if (
+                    replacement_order_number is None
+                    and demo_order_number == 10
+                ):
                     connection.execute(
                         """
                         INSERT INTO factory_events

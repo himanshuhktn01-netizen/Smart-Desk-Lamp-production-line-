@@ -286,6 +286,26 @@ class MachineRuntime:
             raise ValueError(f"duplicate runtime job: {job.job_id}")
         self._jobs[job.job_id] = job
 
+    def remove_job(self, job_id: str) -> Optional[RuntimeJob]:
+        """Release one persisted terminal job from this machine's runtime queue."""
+
+        return self._jobs.pop(job_id, None)
+
+    def remove_terminal_jobs_for_orders(self, order_ids: set[str]) -> None:
+        """Remove only terminal in-memory jobs for a committed order clear."""
+
+        terminal = {
+            RuntimeJobStatus.COMPLETED,
+            RuntimeJobStatus.INTERRUPTED,
+            RuntimeJobStatus.SCRAPPED,
+        }
+        for job in tuple(self._jobs.values()):
+            if job.order_id not in order_ids:
+                continue
+            if job.status not in terminal:
+                raise RuntimeError("cannot remove a non-terminal production job")
+            self._jobs.pop(job.job_id)
+
     def clear_jobs(self) -> None:
         """Discard in-memory jobs after the corresponding persistent reset commits."""
 

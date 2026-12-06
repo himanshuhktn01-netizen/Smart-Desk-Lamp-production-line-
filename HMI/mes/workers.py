@@ -194,7 +194,21 @@ class MESWorker(QObject):
                 report_type = ReportType(str(values["report_type"]))
                 file_format = ReportFormat(str(values["file_format"]))
                 filters = dict(values.get("filters", {}))
-                result = mes.reporting.export(report_type, file_format, **filters)
+                output_directory = values.get("output_directory")
+                if output_directory is not None and not isinstance(
+                    output_directory, str
+                ):
+                    raise ValueError("Save Location must be a folder path.")
+                if isinstance(output_directory, str):
+                    output_directory = output_directory.strip()
+                    if not output_directory:
+                        raise ValueError("Enter a folder path in Save Location.")
+                result = mes.reporting.export(
+                    report_type,
+                    file_format,
+                    output_directory=output_directory,
+                    **filters,
+                )
             elif action == "confirm_next_order":
                 decision = values.get("create_another")
                 if not isinstance(decision, bool):
@@ -235,11 +249,38 @@ class MESWorker(QObject):
                 )
                 assert client is not None
                 result = client.start_production("MULTI_VARIANT")
-            elif action == "factory_reset":
-                result = services.engine_client.factory_reset(
-                    str(values.get("confirmation", "")),
-                    request_id=request_id,
+            elif action == "preview_discard_current_order":
+                result = services.engine_client.preview_current_order_discard()
+            elif action == "discard_current_order":
+                result = services.engine_client.discard_current_order(
+                    str(values["customer_order_id"]),
+                    str(values["reason"]),
                 )
+            elif action in {
+                "stop",
+                "force_stop",
+                "reset",
+                "pause",
+                "resume",
+                "set_simulation_speed",
+            }:
+                if action == "stop":
+                    result = services.engine_client.stop()
+                elif action == "force_stop":
+                    result = services.engine_client.force_stop(
+                        str(values.get("reason", "operator force stop"))
+                    )
+                elif action == "reset":
+                    result = services.engine_client.reset()
+                elif action == "pause":
+                    result = services.engine_client.pause()
+                elif action == "resume":
+                    result = services.engine_client.resume()
+                else:
+                    speed = values.get("speed")
+                    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+                        raise ValueError("simulation speed must be numeric")
+                    result = services.engine_client.set_simulation_speed(float(speed))
             elif action == "set_auto_demo_mode":
                 enabled = bool(values.get("enabled", True))
                 SimulationSettingsStore(services.database).set_demo_mode(enabled)
@@ -329,6 +370,13 @@ class MESWorker(QObject):
                     )
                 )
 
+            active_tracking = tuple(
+                item
+                for item in tracking
+                if item.status.value != "Cancelled"
+                and item.current_stage
+                not in {"Aborted / unfinished", "Discarded / unfinished"}
+            )
             variant_summary: dict[str, dict[str, int]] = {
                 name: {
                     "ordered": 0,
@@ -340,7 +388,7 @@ class MESWorker(QObject):
                 }
                 for name in ("Basic", "Smart", "Premium")
             }
-            for item in tracking:
+            for item in active_tracking:
                 summary = variant_summary[item.variant.value]
                 summary["ordered"] += item.ordered_quantity
                 summary["planned"] += item.planned_quantity
@@ -348,7 +396,7 @@ class MESWorker(QObject):
                 summary["rejected"] += item.rejected_quantity
                 summary["reworked"] += item.reworked_quantity
                 summary["scrapped"] += item.scrapped_quantity
-            statuses = [item.status.value for item in tracking]
+            statuses = [item.status.value for item in active_tracking]
             queue_by_id = {entry.work_order_id: entry for entry in queue}
             customer_by_id = {item["customer_id"]: item for item in customers}
             settings = SimulationSettingsStore(services.database).get_settings()
@@ -389,6 +437,7 @@ class MESWorker(QObject):
                     "engine_status": engine_status,
                     "engine_connection": engine_connection,
                     "engine_error": engine_error,
+                    "engine_diagnostic": engine_snapshot.get("engine_diagnostic"),
                     "auto_demo_mode": settings.auto_demo_mode,
                     "demo_run": engine_snapshot.get(
                         "demo_run", build_demo_run_snapshot(services.database)
@@ -417,8 +466,12 @@ class MESWorker(QObject):
                             value in {"Draft", "Queued", "On Hold"}
                             for value in statuses
                         ),
-                        "ordered": sum(item.ordered_quantity for item in tracking),
-                        "planned": sum(item.planned_quantity for item in tracking),
+                        "ordered": sum(
+                            item.ordered_quantity for item in active_tracking
+                        ),
+                        "planned": sum(
+                            item.planned_quantity for item in active_tracking
+                        ),
                         "completed": sum(
                             item.actual_completed_quantity for item in tracking
                         ),

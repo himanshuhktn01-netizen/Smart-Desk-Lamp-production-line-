@@ -21,12 +21,10 @@ class ProductionLinePage(DataPage):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
             "Production Line",
-            "Orders are sourced from the production engine; this view does not create demand.",
+            "Automatic production uses M01–M07, simulated quality decisions, "
+            "replenished demo materials, and bounded recovery.",
             parent,
         )
-        self.production_summary_label = QLabel("No active production order.")
-        self.production_summary_label.setObjectName("section_heading")
-        self.content_layout.addWidget(self.production_summary_label)
         self.flow_panel = QFrame(self)
         self.flow_panel.setObjectName("flow_panel")
         flow_layout = QVBoxLayout(self.flow_panel)
@@ -39,6 +37,8 @@ class ProductionLinePage(DataPage):
         component_heading.setObjectName("section_heading")
         flow_layout.addWidget(component_heading)
         component_scroll, component_container, component_layout = self._scrollable_row()
+        self.component_scroll = component_scroll
+        self.component_container = component_container
         self.component_cards: dict[str, MachineCard] = {}
         for machine_id in ("M01", "M02", "M03", "M04"):
             card = MachineCard(
@@ -64,6 +64,8 @@ class ProductionLinePage(DataPage):
         downstream_scroll, downstream_container, downstream_layout = self._scrollable_row(
             minimum_width=850
         )
+        self.downstream_scroll = downstream_scroll
+        self.downstream_container = downstream_container
         self.bin_node, self.bin_detail = self._make_bin_node(downstream_container)
         downstream_layout.addWidget(self.bin_node)
         downstream_layout.addWidget(self._arrow(downstream_container))
@@ -81,6 +83,10 @@ class ProductionLinePage(DataPage):
         downstream_scroll.setMinimumHeight(150)
         flow_layout.addWidget(downstream_scroll)
         self.content_layout.addWidget(self.flow_panel)
+        self.run_progress = QLabel("Production demo run: not started", self)
+        self.run_progress.setObjectName("demo_run_progress")
+        self.run_progress.setWordWrap(True)
+        self.content_layout.addWidget(self.run_progress)
 
     @staticmethod
     def _scrollable_row(
@@ -120,6 +126,17 @@ class ProductionLinePage(DataPage):
     def update_snapshot(self, snapshot: dict[str, object]) -> None:
         """Render machine flow and persisted production orders."""
 
+        run = snapshot.get("demo_run")
+        if isinstance(run, dict) and run.get("run_id"):
+            profile = str(run.get("profile", "production")).replace("_", " ")
+            self.run_progress.setText(
+                f"{profile} run: {run.get('packaged_quantity', 0)} lamps packaged · "
+                f"{run.get('completed_order_count', 0)}/"
+                f"{run.get('generated_order_count', 0)} generated orders complete"
+            )
+        else:
+            self.run_progress.setText("Production demo run: not started")
+
         machines = {
             machine.get("machine_id"): machine
             for machine in snapshot.get("machines", [])
@@ -142,29 +159,6 @@ class ProductionLinePage(DataPage):
             " · ".join(f"{component}: {level}" for component, level in bin_levels.items())
             or "No approved BIN stock"
         )
-        current_order = snapshot.get("current_order")
-        if isinstance(current_order, dict):
-            active_stage = next(
-                (
-                    f"{machine.get('machine_id')} · {machine.get('operation')}"
-                    for machine in machines.values()
-                    if str(machine.get("state", "")).upper() in {"RUNNING", "PAUSED"}
-                    and machine.get("operation")
-                ),
-                "Waiting for the next operation",
-            )
-            self.production_summary_label.setText(
-                f"CURRENT · {current_order.get('variant', 'Unknown')} · "
-                f"Customer order {current_order.get('customer_order_id', '—')} · "
-                f"Work order {current_order.get('work_order_id', '—')} · "
-                f"{current_order.get('actual_completed_quantity', 0)}/"
-                f"{current_order.get('planned_quantity', 0)} packaged · {active_stage}"
-            )
-        else:
-            self.production_summary_label.setText(
-                f"CURRENT · {snapshot.get('engine_status', 'Unknown')} · "
-                "No active production order"
-            )
         rows = [
             (
                 order.get("order_id"),

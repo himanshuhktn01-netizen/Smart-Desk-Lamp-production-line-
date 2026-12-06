@@ -10,7 +10,6 @@ from typing import Callable
 from PySide6.QtCore import QElapsedTimer, QObject, QThread, QTimer, Signal, Slot
 
 from lampline.core.engine import EngineStatus, ProductionEngine
-from lampline.core.factory_reset import FactoryResetService
 from lampline.core.engine_host import ensure_engine_host
 from lampline.core.engine_ipc import (
     EngineControlServer,
@@ -71,7 +70,6 @@ def create_runtime_services(
     database_path: str | Path = DEFAULT_DATABASE_PATH,
     *,
     fault_authorize: AuthorizationCheck | None = None,
-    reports_directory: str | Path = Path("reports"),
 ) -> RuntimeServices:
     """Construct persistent services; call this only from the worker thread."""
 
@@ -83,11 +81,7 @@ def create_runtime_services(
         database = Database(database_path)
         engine = ProductionEngine(database, fault_authorize=fault_authorize)
         fault_manager = engine.fault_manager
-        engine_control_server = EngineControlServer(
-            database,
-            engine,
-            reports_directory=reports_directory,
-        )
+        engine_control_server = EngineControlServer(database, engine)
         engine_control_server.listen()
     except Exception:
         try:
@@ -115,6 +109,8 @@ class HMIWorker(QObject):
     snapshot_ready = Signal(object)
     error_occurred = Signal(str)
     operation_completed = Signal(str)
+    order_clear_preflight_ready = Signal(object)
+    orders_cleared = Signal(int)
     closed = Signal()
 
     def __init__(
@@ -163,7 +159,23 @@ class HMIWorker(QObject):
             return
         args = arguments if isinstance(arguments, tuple) else ()
         try:
-            if isinstance(services, RemoteRuntimeServices):
+            if action == "inspect_order_clear":
+                if isinstance(services, RemoteRuntimeServices):
+                    result = services.engine_client.order_clear_status()
+                else:
+                    count, blockers = services.engine.order_clear_status()
+                    result = {"order_count": count, "blockers": blockers}
+                self.order_clear_preflight_ready.emit(result)
+                return
+            if action == "clear_previous_orders":
+                confirmation = str(args[0]) if args else ""
+                count = (
+                    services.engine_client.clear_previous_orders(confirmation)
+                    if isinstance(services, RemoteRuntimeServices)
+                    else services.engine.clear_previous_orders(confirmation)
+                )
+                self.orders_cleared.emit(count)
+            elif isinstance(services, RemoteRuntimeServices):
                 self._dispatch_remote(services, action, args)
             else:
                 engine = services.engine
@@ -183,10 +195,6 @@ class HMIWorker(QObject):
                     engine.force_stop(*args)
                 elif action == "reset":
                     engine.reset()
-                elif action == "factory_reset":
-                    FactoryResetService(
-                        services.database, engine
-                    ).reset(str(args[0]) if args else "")
                 elif action == "set_simulation_speed":
                     engine.set_simulation_speed(*args)
                 elif action == "set_auto_demo_mode":
@@ -238,8 +246,6 @@ class HMIWorker(QObject):
             client.force_stop(str(args[0]) if args else "operator force stop")
         elif action == "reset":
             client.reset()
-        elif action == "factory_reset":
-            client.factory_reset(str(args[0]) if args else "")
         elif action == "set_simulation_speed":
             client.set_simulation_speed(float(args[0]))
         elif action == "set_auto_demo_mode":

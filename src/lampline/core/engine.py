@@ -58,7 +58,7 @@ from lampline.production.quality import (
     QualityControl,
     QualityInspection,
 )
-from lampline.production.rework import ReworkManager, ReworkRecord
+from lampline.production.rework import ReworkManager, ReworkRecord, ScrapRecord
 from lampline.production.stations import (
     PRODUCTION_CONFIGURATION,
     ProductionConfiguration,
@@ -94,6 +94,7 @@ class ProductionOrderStatus(str, Enum):
     WAITING_PACKAGING_MATERIAL = "WAITING_PACKAGING_MATERIAL"
     PACKAGED = "PACKAGED"
     SCRAPPED = "SCRAPPED"
+    ABORTED = "ABORTED"
 
 
 @dataclass(frozen=True)
@@ -176,8 +177,8 @@ def _utc_datetime(value: datetime) -> datetime:
 class ProductionEngine:
     """Coordinate machine runtimes and existing production services.
 
-    Orders are created only through :meth:`request_production`. Component QC
-    and final-test outcomes remain explicit calls from an operator or caller.
+    Orders are created only through :meth:`request_production`.     Component QC and final-test outcomes remain explicit service calls. Automatic
+    demo mode derives those outcomes from deterministic simulated measurements.
     """
 
     def __init__(
@@ -195,6 +196,7 @@ class ProductionEngine:
         packaging: Optional[Packaging] = None,
         fault_authorize: Optional[AuthorizationCheck] = None,
         auto_demo_mode: bool = False,
+        startup_recovery: bool = True,
     ) -> None:
         self.database = database
         self.configuration = configuration
@@ -255,7 +257,9 @@ class ProductionEngine:
                 self._machine_fault_holds.setdefault(fault.machine_id, {})[
                     fault.fault_id
                 ] = fault.severity
-        self._recover_unclean_run()
+        if startup_recovery:
+            self._recover_unclean_run()
+            self._reconcile_stale_force_stops()
         self._load_runtime_jobs()
 
     def _validate_service_databases(self) -> None:
@@ -301,11 +305,24 @@ class ProductionEngine:
                 "SELECT * FROM machine_runtime_jobs WHERE status = 'RUNNING' "
                 "ORDER BY created_at, job_id"
             ).fetchall()
+            restart_rows = connection.execute(
+                """
+                SELECT jobs.* FROM machine_runtime_jobs AS jobs
+                WHERE jobs.status = 'INTERRUPTED'
+                    AND EXISTS (
+                        SELECT 1 FROM machine_interruption_records AS interruptions
+                        WHERE interruptions.job_id = jobs.job_id
+                            AND lower(interruptions.reason) LIKE
+                                'engine restarted while work was active%'
+                    )
+                ORDER BY jobs.created_at, jobs.job_id
+                """
+            ).fetchall()
         unclean = bool(active_rows) or self._status in (
             EngineStatus.RUNNING,
             EngineStatus.STOPPING,
         )
-        if not unclean:
+        if not unclean and not restart_rows:
             return
 
         now = self._now()
@@ -323,28 +340,38 @@ class ProductionEngine:
                         else "Unknown operation"
                     )
                 )
-                connection.execute(
+                existing_restart = connection.execute(
                     """
-                    INSERT INTO machine_interruption_records
-                        (interruption_id, job_id, order_id, machine_id, subject_id,
-                         operation_index, operation_name, operation_elapsed_seconds,
-                         total_elapsed_seconds, interrupted_at, reason)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    SELECT 1 FROM machine_interruption_records
+                    WHERE job_id = ? AND lower(reason) LIKE
+                        'engine restarted while work was active%'
+                    LIMIT 1
                     """,
-                    (
-                        str(uuid4()),
-                        row["job_id"],
-                        row["order_id"],
-                        row["machine_id"],
-                        row["subject_id"],
-                        operation_index,
-                        operation_name,
-                        row["operation_elapsed_seconds"],
-                        row["total_elapsed_seconds"],
-                        now.isoformat(),
-                        "engine restarted while work was active; inspection required",
-                    ),
-                )
+                    (row["job_id"],),
+                ).fetchone()
+                if existing_restart is None:
+                    connection.execute(
+                        """
+                        INSERT INTO machine_interruption_records
+                            (interruption_id, job_id, order_id, machine_id, subject_id,
+                             operation_index, operation_name, operation_elapsed_seconds,
+                             total_elapsed_seconds, interrupted_at, reason)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            row["job_id"],
+                            row["order_id"],
+                            row["machine_id"],
+                            row["subject_id"],
+                            operation_index,
+                            operation_name,
+                            row["operation_elapsed_seconds"],
+                            row["total_elapsed_seconds"],
+                            now.isoformat(),
+                            "engine restarted while work was active; safe resumption pending",
+                        ),
+                    )
                 connection.execute(
                     "UPDATE machine_runtime_jobs SET status = 'INTERRUPTED', updated_at = ? "
                     "WHERE job_id = ?",
@@ -357,11 +384,352 @@ class ProductionEngine:
                 """,
                 (EngineStatus.STOPPED.value, now.isoformat()),
             )
+            candidates = connection.execute(
+                """
+                SELECT jobs.*, orders.status AS order_status,
+                    COUNT(interruptions.interruption_id) AS interruption_count,
+                    SUM(CASE WHEN lower(interruptions.reason) LIKE
+                        'engine restarted while work was active%'
+                        THEN 1 ELSE 0 END) AS restart_count,
+                    SUM(CASE WHEN interruptions.disposition = 'ABORTED'
+                        OR interruptions.fault_id IS NOT NULL
+                        OR lower(interruptions.reason) NOT LIKE
+                            'engine restarted while work was active%'
+                        THEN 1 ELSE 0 END) AS unsafe_count
+                FROM machine_runtime_jobs AS jobs
+                JOIN production_orders AS orders ON orders.order_id = jobs.order_id
+                LEFT JOIN machine_interruption_records AS interruptions
+                    ON interruptions.job_id = jobs.job_id
+                WHERE jobs.status = 'INTERRUPTED'
+                    AND orders.status != ?
+                GROUP BY jobs.job_id
+                HAVING interruption_count > 0
+                    AND restart_count = interruption_count
+                    AND unsafe_count = 0
+                ORDER BY jobs.created_at, jobs.job_id
+                """,
+                (ProductionOrderStatus.ABORTED.value,),
+            ).fetchall()
+            for row in candidates:
+                if not self._restart_job_is_safe_on(connection, row):
+                    continue
+                if row["machine_id"] in self._machine_fault_holds:
+                    continue
+                station = self.configuration.station(row["machine_id"])
+                if station is None:
+                    continue
+                try:
+                    RuntimeJob(
+                        job_id=row["job_id"],
+                        order_id=row["order_id"],
+                        machine_id=row["machine_id"],
+                        kind=JobKind(row["job_type"]),
+                        operations=station.operations,
+                        component_type=(
+                            None
+                            if row["component_type"] is None
+                            else ComponentType(row["component_type"])
+                        ),
+                        subject_id=row["subject_id"],
+                        status=RuntimeJobStatus.QUEUED,
+                        current_operation_index=row["operation_index"],
+                        operation_elapsed_seconds=row[
+                            "operation_elapsed_seconds"
+                        ],
+                        total_elapsed_seconds=row["total_elapsed_seconds"],
+                        created_at=datetime.fromisoformat(row["created_at"]),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                connection.execute(
+                    """
+                    UPDATE machine_runtime_jobs
+                    SET status = 'QUEUED', updated_at = ?
+                    WHERE job_id = ? AND status = 'INTERRUPTED'
+                    """,
+                    (now.isoformat(), row["job_id"]),
+                )
+                connection.execute(
+                    """
+                    UPDATE machine_interruption_records
+                    SET disposition = 'RESUMED', resolved_at = ?,
+                        inspection_notes = 'Persisted operation progress validated and job requeued after unexpected Engine Host restart.'
+                    WHERE job_id = ?
+                        AND lower(reason) LIKE
+                            'engine restarted while work was active%'
+                """,
+                    (now.isoformat(), row["job_id"]),
+                )
+                self._insert_event(
+                    connection,
+                    FactoryEvent(
+                        timestamp=now,
+                        event_type="machine.work_recovered",
+                        details={
+                            "job_id": row["job_id"],
+                            "order_id": row["order_id"],
+                            "machine_id": row["machine_id"],
+                            "operation_index": row["operation_index"],
+                            "operation_elapsed_seconds": row[
+                                "operation_elapsed_seconds"
+                            ],
+                            "total_elapsed_seconds": row["total_elapsed_seconds"],
+                            "disposition": "RESUMED",
+                        },
+                    ),
+                )
         self._status = EngineStatus.STOPPED
         for machine_id in self._runtimes:
             target = self._fault_hold_state(machine_id) or MachineState.STOPPED
             if self.state_manager.state(machine_id) is not target:
-                self._transition(machine_id, target, "unclean engine recovery")
+                self._transition(machine_id, target, "engine restart recovery")
+
+    def _restart_job_is_safe_on(
+        self, connection: sqlite3.Connection, job: sqlite3.Row
+    ) -> bool:
+        """Avoid replaying a stage whose durable output was already recorded."""
+
+        stage_output = {
+            JobKind.COMPONENT: (
+                "SELECT 1 FROM component_batches WHERE batch_id = ? "
+                "UNION SELECT 1 FROM component_quality_inspections "
+                "WHERE component_batch_id = ? LIMIT 1",
+                (job["subject_id"], job["subject_id"]),
+            ),
+            JobKind.ASSEMBLY: (
+                "SELECT 1 FROM assembly_records WHERE lamp_id = ? LIMIT 1",
+                (job["subject_id"],),
+            ),
+            JobKind.FINAL_TEST: (
+                "SELECT 1 FROM final_test_records WHERE lamp_id = ? LIMIT 1",
+                (job["subject_id"],),
+            ),
+            JobKind.PACKAGING: (
+                "SELECT 1 FROM packaging_records WHERE lamp_id = ? LIMIT 1",
+                (job["subject_id"],),
+            ),
+        }
+        try:
+            kind = JobKind(job["job_type"])
+        except ValueError:
+            return False
+        if job["subject_id"] is None:
+            return False
+        query, parameters = stage_output[kind]
+        return connection.execute(query, parameters).fetchone() is None
+
+    def _reconcile_stale_force_stops(self) -> None:
+        """Abort force-stopped jobs and orphan interruptions before jobs are loaded."""
+
+        with self.database.read_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT jobs.*, orders.status AS order_status,
+                    EXISTS (
+                        SELECT 1 FROM machine_interruption_records AS interruptions
+                        WHERE interruptions.job_id = jobs.job_id
+                    ) AS has_interruption,
+                    EXISTS (
+                        SELECT 1 FROM machine_interruption_records AS interruptions
+                        WHERE interruptions.job_id = jobs.job_id
+                            AND interruptions.disposition = 'ABORTED'
+                    ) AS has_aborted_interruption,
+                    EXISTS (
+                        SELECT 1 FROM machine_interruption_records AS interruptions
+                        WHERE interruptions.job_id = jobs.job_id
+                            AND interruptions.disposition IS NULL
+                            AND interruptions.fault_id IS NULL
+                            AND lower(interruptions.reason) NOT LIKE
+                                'engine restarted while work was active%'
+                    ) AS has_legacy_force_stop,
+                    EXISTS (
+                        SELECT 1 FROM machine_interruption_records AS interruptions
+                        WHERE interruptions.job_id = jobs.job_id
+                            AND interruptions.resolved_at IS NULL
+                    ) AS has_unresolved_interruption,
+                    EXISTS (
+                        SELECT 1 FROM machine_runtime_jobs AS related
+                        WHERE related.order_id = jobs.order_id
+                            AND related.status NOT IN
+                                ('COMPLETED', 'SCRAPPED', 'INTERRUPTED')
+                    ) AS has_unfinished_jobs
+                FROM machine_runtime_jobs AS jobs
+                JOIN production_orders AS orders ON orders.order_id = jobs.order_id
+                WHERE jobs.status = 'INTERRUPTED'
+                ORDER BY jobs.created_at, jobs.job_id
+                """
+            ).fetchall()
+        stale_jobs = [
+            row
+            for row in rows
+            if (
+                not row["has_interruption"]
+                or row["has_aborted_interruption"]
+                or row["has_legacy_force_stop"]
+            )
+            and (
+                not row["has_interruption"]
+                or row["order_status"] != ProductionOrderStatus.ABORTED.value
+                or not row["has_aborted_interruption"]
+                or row["has_unresolved_interruption"]
+                or row["has_unfinished_jobs"]
+            )
+        ]
+        if not stale_jobs:
+            return
+
+        now = self._now()
+        order_ids = tuple(dict.fromkeys(row["order_id"] for row in stale_jobs))
+        affected_machine_ids: set[str] = set()
+        with self.database.transaction() as connection:
+            for order_id in order_ids:
+                affected_machine_ids.update(
+                    row["machine_id"]
+                    for row in connection.execute(
+                        "SELECT DISTINCT machine_id FROM machine_runtime_jobs "
+                        "WHERE order_id = ?",
+                        (order_id,),
+                    ).fetchall()
+                )
+            for job in stale_jobs:
+                if not job["has_interruption"]:
+                    station = self.configuration.station(job["machine_id"])
+                    operation_index = int(job["operation_index"])
+                    operation_name = (
+                        "Unknown persisted operation"
+                        if station is None
+                        else (
+                            station.operations[operation_index].name
+                            if 0 <= operation_index < len(station.operations)
+                            else "Cycle complete; handoff recovery required"
+                        )
+                    )
+                    reason = (
+                        "orphan interrupted job reconciled as aborted; "
+                        "no interruption record was persisted"
+                    )
+                    interruption = MachineInterruption(
+                        interruption_id=str(uuid4()),
+                        job_id=job["job_id"],
+                        order_id=job["order_id"],
+                        machine_id=job["machine_id"],
+                        subject_id=job["subject_id"],
+                        operation_index=operation_index,
+                        operation_name=operation_name,
+                        operation_elapsed_seconds=job["operation_elapsed_seconds"],
+                        total_elapsed_seconds=job["total_elapsed_seconds"],
+                        interrupted_at=now,
+                        reason=reason,
+                        resolved_at=now,
+                        disposition="ABORTED",
+                        inspection_notes=(
+                            "Reconciled from persisted runtime-job metadata at host startup."
+                        ),
+                        fault_id=None,
+                    )
+                    self._insert_interruption(connection, interruption)
+                    self._insert_event(
+                        connection,
+                        FactoryEvent(
+                            timestamp=now,
+                            event_type="machine.work_interrupted",
+                            details={
+                                "interruption_id": interruption.interruption_id,
+                                "job_id": job["job_id"],
+                                "order_id": job["order_id"],
+                                "machine_id": job["machine_id"],
+                                "operation_index": operation_index,
+                                "operation_name": operation_name,
+                                "operation_elapsed_seconds": job[
+                                    "operation_elapsed_seconds"
+                                ],
+                                "total_elapsed_seconds": job["total_elapsed_seconds"],
+                                "reason": reason,
+                                "disposition": "ABORTED",
+                                "reconciled_from_persisted_metadata": True,
+                            },
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE machine_interruption_records
+                        SET disposition = 'ABORTED',
+                            resolved_at = COALESCE(resolved_at, ?),
+                            inspection_notes = CASE
+                                WHEN inspection_notes = '' THEN
+                                    'Legacy force-stop interruption reconciled at host startup.'
+                                ELSE inspection_notes
+                            END
+                        WHERE job_id = ?
+                            AND fault_id IS NULL
+                            AND (
+                                disposition = 'ABORTED'
+                                OR (
+                                    disposition IS NULL
+                                    AND lower(reason) NOT LIKE
+                                        'engine restarted while work was active%'
+                                )
+                            )
+                        """,
+                        (now.isoformat(), job["job_id"]),
+                    )
+
+            for order_id in order_ids:
+                self._mark_order_aborted_on(
+                    connection,
+                    order_id,
+                    now,
+                    "reconciled stale force-stop interruption",
+                )
+                connection.execute(
+                    """
+                    UPDATE machine_runtime_jobs
+                    SET status = 'SCRAPPED', updated_at = ?
+                    WHERE order_id = ? AND status NOT IN
+                        ('COMPLETED', 'SCRAPPED', 'INTERRUPTED')
+                    """,
+                    (now.isoformat(), order_id),
+                )
+                existing_abort = connection.execute(
+                    """
+                    SELECT 1 FROM factory_events
+                    WHERE event_type = 'production.order_aborted'
+                        AND json_extract(details_json, '$.order_id') = ?
+                    LIMIT 1
+                    """,
+                    (order_id,),
+                ).fetchone()
+                if existing_abort is None:
+                    self._insert_event(
+                        connection,
+                        FactoryEvent(
+                            timestamp=now,
+                            event_type="production.order_aborted",
+                            details={
+                                "order_id": order_id,
+                                "reason": "stale interrupted job reconciled at host startup",
+                                "disposition": "ABORTED / unfinished",
+                                "job_ids": [
+                                    row["job_id"]
+                                    for row in stale_jobs
+                                    if row["order_id"] == order_id
+                                ],
+                            },
+                        ),
+                    )
+
+        for runtime in self._runtimes.values():
+            for job in runtime.jobs:
+                if job.order_id in order_ids:
+                    runtime.remove_job(job.job_id)
+        if self._status is EngineStatus.STOPPED:
+            for machine_id in affected_machine_ids:
+                target = self._fault_hold_state(machine_id) or MachineState.STOPPED
+                if self.state_manager.state(machine_id) is not target:
+                    self._transition(
+                        machine_id, target, "stale interrupted job reconciliation"
+                    )
 
     def _load_runtime_jobs(self) -> None:
         terminal = (
@@ -372,11 +740,13 @@ class ProductionEngine:
         with self.database.read_connection() as connection:
             rows = connection.execute(
                 """
-                SELECT * FROM machine_runtime_jobs
-                WHERE status NOT IN (?, ?, ?)
-                ORDER BY created_at, job_id
+                SELECT jobs.* FROM machine_runtime_jobs AS jobs
+                JOIN production_orders AS orders ON orders.order_id = jobs.order_id
+                WHERE jobs.status NOT IN (?, ?, ?)
+                    AND orders.status != ?
+                ORDER BY jobs.created_at, jobs.job_id
                 """,
-                terminal,
+                (*terminal, ProductionOrderStatus.ABORTED.value),
             ).fetchall()
         for row in rows:
             station = self.configuration.station(row["machine_id"])
@@ -584,6 +954,721 @@ class ProductionEngine:
             ).fetchall()
         return tuple(self._order_from_row(row) for row in rows)
 
+    def order_clear_status(self) -> tuple[int, tuple[str, ...]]:
+        """Return the number of safely clearable standalone orders and blockers."""
+
+        with self.database.read_connection() as connection:
+            return self._order_clear_status_on(connection)
+
+    def clear_previous_orders(self, confirmation_text: str) -> int:
+        """Clear safe standalone engine orders without deleting MES or QC history."""
+
+        if confirmation_text != "CLEAR ALL ORDERS":
+            raise ValueError("confirmation text must exactly match CLEAR ALL ORDERS")
+
+        now = self._now()
+        with self.database.transaction() as connection:
+            order_count, blockers = self._order_clear_status_on(connection)
+            if blockers:
+                raise RuntimeError(
+                    "Cannot clear previous orders: " + "; ".join(blockers)
+                )
+            order_ids = self._clearable_order_ids_on(connection)
+            placeholders = ",".join("?" for _ in order_ids)
+            connection.execute(
+                f"DELETE FROM machine_runtime_jobs WHERE order_id IN ({placeholders})",
+                order_ids,
+            )
+            connection.execute(
+                f"DELETE FROM production_orders WHERE order_id IN ({placeholders})",
+                order_ids,
+            )
+            self._insert_event(
+                connection,
+                FactoryEvent(
+                    timestamp=now,
+                    event_type="production.orders_cleared",
+                    details={
+                        "order_count": order_count,
+                        "order_ids": list(order_ids),
+                        "mes_history_retained": True,
+                    },
+                ),
+            )
+            violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(
+                    "Clearing orders would leave foreign-key violations"
+                )
+
+        cleared_order_ids = set(order_ids)
+        for runtime in self._runtimes.values():
+            runtime.remove_terminal_jobs_for_orders(cleared_order_ids)
+        return order_count
+
+    def preview_current_order_discard(self) -> Optional[dict[str, object]]:
+        """Return one unambiguous active MES order and its unfinished quantities."""
+
+        with self.database.read_connection() as connection:
+            candidates = connection.execute(
+                """
+                SELECT links.customer_order_id,
+                       SUM(CASE WHEN jobs.status = 'RUNNING' THEN 1 ELSE 0 END)
+                           AS running_job_count
+                FROM mes_engine_order_links AS links
+                LEFT JOIN machine_runtime_jobs AS jobs
+                    ON jobs.order_id = links.engine_order_id
+                JOIN production_orders AS orders
+                    ON orders.order_id = links.engine_order_id
+                JOIN mes_customer_orders AS customer_orders
+                    ON customer_orders.customer_order_id = links.customer_order_id
+                WHERE customer_orders.status = 'CONFIRMED'
+                    AND orders.status NOT IN (?, ?, ?)
+                GROUP BY links.customer_order_id
+                ORDER BY running_job_count DESC, links.customer_order_id
+                """,
+                (
+                    ProductionOrderStatus.ABORTED.value,
+                    ProductionOrderStatus.PACKAGED.value,
+                    ProductionOrderStatus.SCRAPPED.value,
+                ),
+            ).fetchall()
+            running_candidates = [
+                row for row in candidates if int(row["running_job_count"]) > 0
+            ]
+            selected = running_candidates or candidates
+            if len(selected) != 1:
+                return None
+            customer_order_id = str(selected[0]["customer_order_id"])
+            order = connection.execute(
+                """
+                SELECT orders.customer_order_id, orders.customer_id, orders.status,
+                       orders.is_sample, orders.demo_run_id, orders.demo_order_number,
+                       customer.name, orders.requested_delivery_at, orders.priority
+                FROM mes_customer_orders AS orders
+                JOIN mes_customers AS customer USING (customer_id)
+                WHERE orders.customer_order_id = ?
+                """,
+                (customer_order_id,),
+            ).fetchone()
+            if order is None or order["status"] != "CONFIRMED":
+                return None
+            lines = connection.execute(
+                """
+                SELECT lines.variant, lines.ordered_quantity,
+                       COALESCE((
+                           SELECT COUNT(DISTINCT packages.lamp_id)
+                           FROM mes_work_orders AS work
+                           JOIN mes_engine_order_links AS links
+                               ON links.work_order_id = work.work_order_id
+                           JOIN machine_runtime_jobs AS jobs
+                               ON jobs.order_id = links.engine_order_id
+                               AND jobs.job_type = 'PACKAGING'
+                           JOIN packaging_records AS packages
+                               ON packages.lamp_id = jobs.subject_id
+                           WHERE work.customer_order_id = lines.customer_order_id
+                               AND work.variant = lines.variant
+                       ), 0) AS packaged_quantity
+                FROM mes_customer_order_lines AS lines
+                WHERE lines.customer_order_id = ?
+                ORDER BY lines.line_number
+                """,
+                (customer_order_id,),
+            ).fetchall()
+        remaining_lines = [
+            {
+                "variant": str(line["variant"]),
+                "quantity": int(line["ordered_quantity"])
+                - int(line["packaged_quantity"]),
+                "packaged_quantity": int(line["packaged_quantity"]),
+            }
+            for line in lines
+            if int(line["ordered_quantity"]) > int(line["packaged_quantity"])
+        ]
+        remaining_quantity = sum(int(line["quantity"]) for line in remaining_lines)
+        if remaining_quantity <= 0:
+            return None
+        return {
+            "customer_order_id": customer_order_id,
+            "customer_name": str(order["name"]),
+            "status": str(order["status"]),
+            "is_sample": bool(order["is_sample"]),
+            "demo_run_id": order["demo_run_id"],
+            "demo_order_number": order["demo_order_number"],
+            "requested_delivery_at": str(order["requested_delivery_at"]),
+            "priority": str(order["priority"]),
+            "remaining_lines": remaining_lines,
+            "remaining_quantity": remaining_quantity,
+            "packaged_quantity": sum(
+                int(line["packaged_quantity"]) for line in lines
+            ),
+        }
+
+    def discard_customer_order(
+        self, customer_order_id: str, reason: str
+    ) -> dict[str, object]:
+        """Abort unfinished engine work for one MES order while retaining its history."""
+
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("discard reason must not be empty")
+        preview = self.preview_current_order_discard()
+        if preview is None or preview["customer_order_id"] != customer_order_id:
+            raise RuntimeError(
+                "the selected customer order is no longer the unambiguous active order"
+            )
+
+        now = self._now()
+        reason_text = reason.strip()
+        aborted_order_ids: list[str] = []
+        affected_machine_ids: set[str] = set()
+        replacement: Optional[dict[str, object]] = None
+        with self.database.transaction() as connection:
+            order = connection.execute(
+                """
+                SELECT customer_id, status, is_sample, demo_run_id,
+                       demo_order_number, requested_delivery_at, priority
+                FROM mes_customer_orders WHERE customer_order_id = ?
+                """,
+                (customer_order_id,),
+            ).fetchone()
+            if order is None or order["status"] != "CONFIRMED":
+                raise RuntimeError("customer order is no longer active")
+
+            work_orders = connection.execute(
+                """
+                SELECT work.work_order_id, work.variant, work.ordered_quantity,
+                       work.actual_completed_quantity, work.status
+                FROM mes_work_orders AS work
+                WHERE work.customer_order_id = ?
+                ORDER BY work.work_order_id
+                """,
+                (customer_order_id,),
+            ).fetchall()
+            remaining_lines: list[dict[str, object]] = []
+            packaged_by_work_order: dict[str, int] = {}
+            for work in work_orders:
+                packaged = int(
+                    connection.execute(
+                        """
+                        SELECT COUNT(DISTINCT packages.lamp_id)
+                        FROM mes_engine_order_links AS links
+                        JOIN machine_runtime_jobs AS jobs
+                            ON jobs.order_id = links.engine_order_id
+                            AND jobs.job_type = 'PACKAGING'
+                        JOIN packaging_records AS packages
+                            ON packages.lamp_id = jobs.subject_id
+                        WHERE links.work_order_id = ?
+                        """,
+                        (work["work_order_id"],),
+                    ).fetchone()[0]
+                )
+                packaged_by_work_order[str(work["work_order_id"])] = packaged
+                remaining = max(int(work["ordered_quantity"]) - packaged, 0)
+                if remaining:
+                    remaining_lines.append(
+                        {"variant": str(work["variant"]), "quantity": remaining}
+                    )
+            if not work_orders:
+                order_lines = connection.execute(
+                    """
+                    SELECT variant, ordered_quantity
+                    FROM mes_customer_order_lines
+                    WHERE customer_order_id = ?
+                    ORDER BY line_number
+                    """,
+                    (customer_order_id,),
+                ).fetchall()
+                remaining_lines = [
+                    {
+                        "variant": str(line["variant"]),
+                        "quantity": int(line["ordered_quantity"]),
+                    }
+                    for line in order_lines
+                ]
+            if not remaining_lines:
+                raise RuntimeError("customer order has no unfinished quantity to discard")
+
+            linked_orders = connection.execute(
+                """
+                SELECT DISTINCT links.engine_order_id, orders.status
+                FROM mes_engine_order_links AS links
+                JOIN production_orders AS orders
+                    ON orders.order_id = links.engine_order_id
+                WHERE links.customer_order_id = ?
+                """,
+                (customer_order_id,),
+            ).fetchall()
+            for linked in linked_orders:
+                order_id = str(linked["engine_order_id"])
+                packaged = connection.execute(
+                    """
+                    SELECT 1 FROM machine_runtime_jobs AS jobs
+                    JOIN packaging_records AS packages
+                        ON packages.lamp_id = jobs.subject_id
+                    WHERE jobs.order_id = ?
+                        AND jobs.job_type = 'PACKAGING'
+                    LIMIT 1
+                    """,
+                    (order_id,),
+                ).fetchone()
+                if packaged is not None:
+                    continue
+                aborted_order_ids.append(order_id)
+                jobs = connection.execute(
+                    """
+                    SELECT * FROM machine_runtime_jobs
+                    WHERE order_id = ? ORDER BY created_at, job_id
+                    """,
+                    (order_id,),
+                ).fetchall()
+                active_runtime_jobs = [
+                    job
+                    for runtime in self._runtimes.values()
+                    for job in runtime.jobs
+                    if job.order_id == order_id
+                    and job.status is RuntimeJobStatus.RUNNING
+                ]
+                runtime_jobs_by_id = {
+                    job.job_id: job for job in active_runtime_jobs
+                }
+                for job_row in jobs:
+                    job_id = str(job_row["job_id"])
+                    machine_id = str(job_row["machine_id"])
+                    runtime_job = runtime_jobs_by_id.get(job_id)
+                    status = str(job_row["status"])
+                    if status in ("COMPLETED", "SCRAPPED"):
+                        continue
+                    affected_machine_ids.add(machine_id)
+                    if runtime_job is not None:
+                        operation = runtime_job.current_operation
+                        interruption = MachineInterruption(
+                            interruption_id=str(uuid4()),
+                            job_id=job_id,
+                            order_id=order_id,
+                            machine_id=machine_id,
+                            subject_id=runtime_job.subject_id,
+                            operation_index=runtime_job.current_operation_index,
+                            operation_name=(
+                                "Cycle complete; handoff interrupted"
+                                if operation is None
+                                else operation.name
+                            ),
+                            operation_elapsed_seconds=(
+                                runtime_job.operation_elapsed_seconds
+                            ),
+                            total_elapsed_seconds=runtime_job.total_elapsed_seconds,
+                            interrupted_at=now,
+                            reason=reason_text,
+                            resolved_at=now,
+                            disposition="ABORTED",
+                            inspection_notes=(
+                                f"Customer order {customer_order_id} was discarded."
+                            ),
+                        )
+                        self._insert_interruption(connection, interruption)
+                        runtime_job.status = RuntimeJobStatus.INTERRUPTED
+                        connection.execute(
+                            """
+                            UPDATE machine_runtime_jobs
+                            SET status = 'INTERRUPTED', updated_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (now.isoformat(), job_id),
+                        )
+                        self._insert_event(
+                            connection,
+                            FactoryEvent(
+                                timestamp=now,
+                                event_type="machine.work_interrupted",
+                                details={
+                                    "interruption_id": interruption.interruption_id,
+                                    "job_id": job_id,
+                                    "order_id": order_id,
+                                    "customer_order_id": customer_order_id,
+                                    "machine_id": machine_id,
+                                    "operation_name": interruption.operation_name,
+                                    "operation_elapsed_seconds": (
+                                        runtime_job.operation_elapsed_seconds
+                                    ),
+                                    "total_elapsed_seconds": (
+                                        runtime_job.total_elapsed_seconds
+                                    ),
+                                    "reason": reason_text,
+                                    "disposition": "ABORTED",
+                                },
+                            ),
+                        )
+                    elif status == "INTERRUPTED":
+                        connection.execute(
+                            """
+                            UPDATE machine_interruption_records
+                            SET disposition = 'ABORTED',
+                                resolved_at = COALESCE(resolved_at, ?),
+                                inspection_notes = CASE
+                                    WHEN inspection_notes = '' THEN ?
+                                    ELSE inspection_notes
+                                END
+                            WHERE job_id = ?
+                            """,
+                            (
+                                now.isoformat(),
+                                f"Customer order {customer_order_id} was discarded.",
+                                job_id,
+                            ),
+                        )
+                    else:
+                        connection.execute(
+                            """
+                            UPDATE machine_runtime_jobs
+                            SET status = 'SCRAPPED', updated_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (now.isoformat(), job_id),
+                        )
+                connection.execute(
+                    """
+                    UPDATE production_orders
+                    SET status = ?, updated_at = ?
+                    WHERE order_id = ?
+                    """,
+                    (
+                        ProductionOrderStatus.ABORTED.value,
+                        now.isoformat(),
+                        order_id,
+                    ),
+                )
+                self._insert_event(
+                    connection,
+                    FactoryEvent(
+                        timestamp=now,
+                        event_type="production.order_aborted",
+                        details={
+                            "order_id": order_id,
+                            "customer_order_id": customer_order_id,
+                            "reason": reason_text,
+                            "disposition": "ABORTED / unfinished",
+                            "job_ids": [str(job["job_id"]) for job in jobs],
+                            "machine_ids": sorted(
+                                {str(job["machine_id"]) for job in jobs}
+                            ),
+                        },
+                    ),
+                )
+
+            for work in work_orders:
+                work_order_id = str(work["work_order_id"])
+                packaged = packaged_by_work_order[work_order_id]
+                ordered = int(work["ordered_quantity"])
+                old_status = str(work["status"])
+                if packaged >= ordered:
+                    if old_status != "COMPLETED":
+                        connection.execute(
+                            """
+                            UPDATE mes_work_orders
+                            SET actual_completed_quantity = ?, status = 'COMPLETED',
+                                completion_at = COALESCE(completion_at, ?)
+                            WHERE work_order_id = ?
+                            """,
+                            (packaged, now.isoformat(), work_order_id),
+                        )
+                        self._insert_work_order_history_on(
+                            connection,
+                            work_order_id,
+                            old_status,
+                            "COMPLETED",
+                            now,
+                            "Order discard preserved fully packaged work.",
+                            customer_order_id,
+                        )
+                    connection.execute(
+                        """
+                        UPDATE mes_work_order_tracking
+                        SET actual_completed_quantity = ?,
+                            current_stage = 'Completed',
+                            completion_at = COALESCE(completion_at, ?),
+                            last_update_at = ?
+                        WHERE work_order_id = ?
+                        """,
+                        (
+                            packaged,
+                            now.isoformat(),
+                            now.isoformat(),
+                            work_order_id,
+                        ),
+                    )
+                    continue
+                connection.execute(
+                    """
+                    UPDATE mes_work_orders
+                    SET actual_completed_quantity = ?, status = 'CANCELLED'
+                    WHERE work_order_id = ?
+                    """,
+                    (packaged, work_order_id),
+                )
+                connection.execute(
+                    """
+                    UPDATE mes_work_order_tracking
+                    SET actual_completed_quantity = ?,
+                        current_stage = 'Discarded / unfinished',
+                        last_update_at = ?
+                    WHERE work_order_id = ?
+                    """,
+                    (packaged, now.isoformat(), work_order_id),
+                )
+                connection.execute(
+                    """
+                    UPDATE mes_production_queue SET status = 'CANCELLED'
+                    WHERE work_order_id = ? AND status != 'COMPLETED'
+                    """,
+                    (work_order_id,),
+                )
+                if old_status != "CANCELLED":
+                    self._insert_work_order_history_on(
+                        connection,
+                        work_order_id,
+                        old_status,
+                        "CANCELLED",
+                        now,
+                        f"Discarded by operator: {reason_text}",
+                        customer_order_id,
+                    )
+
+            connection.execute(
+                """
+                UPDATE mes_customer_orders
+                SET status = 'CANCELLED',
+                    demo_order_number = CASE
+                        WHEN demo_run_id IS NULL THEN demo_order_number
+                        ELSE NULL
+                    END
+                WHERE customer_order_id = ?
+                """,
+                (customer_order_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO mes_customer_order_status_history
+                    (history_id, customer_order_id, from_status, to_status,
+                     changed_at, details_json)
+                VALUES (?, ?, 'CONFIRMED', 'CANCELLED', ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    customer_order_id,
+                    now.isoformat(),
+                    json.dumps(
+                        {
+                            "source": "operator_discard_current_order",
+                            "reason": reason_text,
+                            "aborted_engine_order_ids": aborted_order_ids,
+                            "remaining_quantity": preview["remaining_quantity"],
+                        },
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            if order["demo_run_id"] is not None:
+                replacement = {
+                    "run_id": str(order["demo_run_id"]),
+                    "order_number": int(order["demo_order_number"]),
+                    "customer_id": str(order["customer_id"]),
+                    "requested_delivery_at": str(order["requested_delivery_at"]),
+                    "priority": str(order["priority"]),
+                    "lines": remaining_lines,
+                }
+                connection.execute(
+                    """
+                    UPDATE demo_production_runs
+                    SET status = 'STOPPED', updated_at = ?
+                    WHERE run_id = ? AND status = 'ACTIVE'
+                    """,
+                    (now.isoformat(), replacement["run_id"]),
+                )
+            self._insert_event(
+                connection,
+                FactoryEvent(
+                    timestamp=now,
+                    event_type="mes.demo_order_discarded",
+                    details={
+                        "customer_order_id": customer_order_id,
+                        "reason": reason_text,
+                        "discarded_at": now.isoformat(),
+                        "aborted_engine_order_ids": aborted_order_ids,
+                        "packaged_quantity": preview["packaged_quantity"],
+                        "replacement": replacement,
+                        "replacement_created": False,
+                    },
+                ),
+            )
+
+        aborted = set(aborted_order_ids)
+        for machine_id, runtime in self._runtimes.items():
+            for job in runtime.jobs:
+                if job.order_id in aborted:
+                    runtime.remove_job(job.job_id)
+                    self._machine_pause_requested.discard(machine_id)
+        for machine_id in affected_machine_ids:
+            self._block_reasons.pop(machine_id, None)
+        self._refresh_machine_states()
+        return {
+            "customer_order_id": customer_order_id,
+            "aborted_engine_order_ids": aborted_order_ids,
+            "remaining_quantity": preview["remaining_quantity"],
+            "packaged_quantity": preview["packaged_quantity"],
+            "replacement_pending": replacement is not None,
+            "reason": reason_text,
+        }
+
+    @staticmethod
+    def _insert_work_order_history_on(
+        connection: sqlite3.Connection,
+        work_order_id: str,
+        from_status: str,
+        to_status: str,
+        now: datetime,
+        reason: str,
+        customer_order_id: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO mes_work_order_status_history
+                (history_id, work_order_id, from_status, to_status, stage,
+                 changed_at, details_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid4()),
+                work_order_id,
+                from_status,
+                to_status,
+                "Discarded / unfinished" if to_status == "CANCELLED" else "Completed",
+                now.isoformat(),
+                json.dumps(
+                    {
+                        "customer_order_id": customer_order_id,
+                        "reason": reason,
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
+        )
+
+    def _order_clear_status_on(
+        self, connection: sqlite3.Connection
+    ) -> tuple[int, tuple[str, ...]]:
+        order_ids = self._clearable_order_ids_on(connection)
+        blockers: list[str] = []
+        if self._status is not EngineStatus.STOPPED:
+            blockers.append("production must be fully STOPPED")
+        if any(runtime.running_jobs for runtime in self._runtimes.values()):
+            blockers.append("one or more machine operations are still active")
+
+        job_counts = {
+            row["status"]: int(row["job_count"])
+            for row in connection.execute(
+                """
+                SELECT status, COUNT(*) AS job_count
+                FROM machine_runtime_jobs
+                GROUP BY status
+                """
+            ).fetchall()
+        }
+        unfinished_statuses = {
+            status: count
+            for status, count in job_counts.items()
+            if status
+            not in {
+                RuntimeJobStatus.COMPLETED.value,
+                RuntimeJobStatus.INTERRUPTED.value,
+                RuntimeJobStatus.SCRAPPED.value,
+            }
+        }
+        if unfinished_statuses:
+            summary = ", ".join(
+                f"{status}: {count}"
+                for status, count in sorted(unfinished_statuses.items())
+            )
+            blockers.append("active or waiting production jobs remain (" + summary + ")")
+
+        unresolved_interruptions = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM machine_interruption_records "
+                "WHERE resolved_at IS NULL"
+            ).fetchone()[0]
+        )
+        if unresolved_interruptions:
+            blockers.append(
+                f"{unresolved_interruptions} interrupted job(s) still require recovery"
+            )
+
+        pending_rework = int(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM rework_records
+                WHERE status IN ('OPEN', 'AWAITING_REINSPECTION')
+                """
+            ).fetchone()[0]
+        )
+        if pending_rework:
+            blockers.append(
+                f"{pending_rework} component rework item(s) remain unresolved"
+            )
+
+        pending_qc = job_counts.get(RuntimeJobStatus.WAITING_QC.value, 0)
+        if pending_qc:
+            blockers.append(f"{pending_qc} component batch(es) still await QC")
+
+        unfinished_orders = int(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM production_orders
+                WHERE status NOT IN (?, ?, ?)
+                """,
+                (
+                    ProductionOrderStatus.PACKAGED.value,
+                    ProductionOrderStatus.SCRAPPED.value,
+                    ProductionOrderStatus.ABORTED.value,
+                ),
+            ).fetchone()[0]
+        )
+        if unfinished_orders:
+            blockers.append(
+                f"{unfinished_orders} production order(s) are not complete or scrapped"
+            )
+        if not order_ids:
+            blockers.append(
+                "no standalone orders are eligible; MES-linked orders and their history are retained"
+            )
+        return len(order_ids), tuple(blockers)
+
+    @staticmethod
+    def _clearable_order_ids_on(
+        connection: sqlite3.Connection,
+    ) -> tuple[str, ...]:
+        rows = connection.execute(
+            """
+            SELECT orders.order_id
+            FROM production_orders AS orders
+            WHERE NOT EXISTS (
+                    SELECT 1 FROM mes_engine_order_links AS links
+                    WHERE links.engine_order_id = orders.order_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM mes_product_genealogy AS genealogy
+                    WHERE genealogy.engine_order_id = orders.order_id
+                )
+                AND json_extract(
+                    orders.shipping_information_json, '$.customer_order_id'
+                ) IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM machine_interruption_records AS interruptions
+                    WHERE interruptions.order_id = orders.order_id
+                )
+            ORDER BY orders.requested_at, orders.order_id
+            """
+        ).fetchall()
+        return tuple(row["order_id"] for row in rows)
+
     @staticmethod
     def _order_from_row(row: sqlite3.Row) -> ProductionOrder:
         return ProductionOrder(
@@ -679,8 +1764,8 @@ class ProductionEngine:
                     total_elapsed_seconds=job.total_elapsed_seconds,
                     interrupted_at=now,
                     reason=reason.strip(),
-                    resolved_at=None,
-                    disposition=None,
+                    resolved_at=now,
+                    disposition="ABORTED",
                     inspection_notes="",
                 )
                 self._insert_interruption(connection, interruption)
@@ -697,18 +1782,141 @@ class ProductionEngine:
                             "operation_name": interruption.operation_name,
                             "operation_elapsed_seconds": job.operation_elapsed_seconds,
                             "reason": reason.strip(),
+                            "disposition": "ABORTED",
                         },
                     ),
                 )
                 interruptions.append(interruption)
                 job.status = RuntimeJobStatus.INTERRUPTED
             self._persist_jobs_on(connection, active, now)
+            affected_order_ids = tuple(
+                dict.fromkeys(interruption.order_id for interruption in interruptions)
+            )
+            for order_id in affected_order_ids:
+                self._mark_order_aborted_on(connection, order_id, now, reason.strip())
+                connection.execute(
+                    """
+                    UPDATE machine_runtime_jobs
+                    SET status = 'SCRAPPED', updated_at = ?
+                    WHERE order_id = ? AND status NOT IN
+                        ('COMPLETED', 'SCRAPPED', 'INTERRUPTED')
+                    """,
+                    (now.isoformat(), order_id),
+                )
+                self._insert_event(
+                    connection,
+                    FactoryEvent(
+                        timestamp=now,
+                        event_type="production.order_aborted",
+                        details={
+                            "order_id": order_id,
+                            "reason": reason.strip(),
+                            "disposition": "ABORTED / unfinished",
+                        },
+                    ),
+                )
             self._status = EngineStatus.STOPPED
             self._persist_engine_state_on(connection, now)
+        aborted_orders = {item.order_id for item in interruptions}
+        for runtime in self._runtimes.values():
+            for job in runtime.jobs:
+                if job.order_id in aborted_orders:
+                    if job.status not in (
+                        RuntimeJobStatus.COMPLETED,
+                        RuntimeJobStatus.SCRAPPED,
+                        RuntimeJobStatus.INTERRUPTED,
+                    ):
+                        job.status = RuntimeJobStatus.SCRAPPED
+                    runtime.remove_job(job.job_id)
         for machine_id in self._runtimes:
             target = self._fault_hold_state(machine_id) or MachineState.STOPPED
             self._transition(machine_id, target, "force stop")
         return tuple(interruptions)
+
+    @staticmethod
+    def _mark_order_aborted_on(
+        connection: sqlite3.Connection,
+        order_id: str,
+        now: datetime,
+        reason: str,
+    ) -> None:
+        connection.execute(
+            """
+            UPDATE production_orders SET status = ?, updated_at = ?
+            WHERE order_id = ?
+            """,
+            (
+                ProductionOrderStatus.ABORTED.value,
+                now.isoformat(),
+                order_id,
+            ),
+        )
+        work_orders = connection.execute(
+            """
+            SELECT work.work_order_id, work.status
+            FROM mes_engine_order_links AS links
+            JOIN mes_work_orders AS work USING (work_order_id)
+            WHERE links.engine_order_id = ?
+            """,
+            (order_id,),
+        ).fetchall()
+        for work_order in work_orders:
+            work_order_id = work_order["work_order_id"]
+            if work_order["status"] in ("QUEUED", "IN_PROGRESS"):
+                connection.execute(
+                    "UPDATE mes_work_orders SET status = 'ON_HOLD' "
+                    "WHERE work_order_id = ?",
+                    (work_order_id,),
+                )
+                ProductionEngine._insert_event(
+                    connection,
+                    FactoryEvent(
+                        timestamp=now,
+                        event_type="production.order_aborted",
+                        details={
+                            "order_id": order_id,
+                            "reason": reason,
+                            "disposition": "ABORTED / unfinished",
+                        },
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO mes_work_order_status_history
+                        (history_id, work_order_id, from_status, to_status, stage,
+                         changed_at, details_json)
+                    VALUES (?, ?, ?, 'ON_HOLD', 'Aborted / unfinished', ?, ?)
+                    """,
+                    (
+                        str(uuid4()),
+                        work_order_id,
+                        work_order["status"],
+                        now.isoformat(),
+                        json.dumps(
+                            {
+                                "engine_order_id": order_id,
+                                "reason": reason,
+                                "disposition": "ABORTED / unfinished",
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE mes_work_order_tracking
+                SET current_stage = 'Aborted / unfinished', last_update_at = ?
+                WHERE work_order_id = ?
+                """,
+                (now.isoformat(), work_order_id),
+            )
+            connection.execute(
+                """
+                UPDATE mes_production_queue SET status = 'ON_HOLD'
+                WHERE work_order_id = ? AND status IN ('QUEUED', 'IN_PROGRESS')
+                """,
+                (work_order_id,),
+            )
 
     def hold(self) -> None:
         """Pause the whole line immediately and freeze simulated time."""
@@ -796,22 +2004,6 @@ class ProductionEngine:
                 self._transition(machine_id, MachineState.IDLE, "operational reset")
         self._persist_engine_state()
         self._record_event("production.reset", {"history_preserved": True})
-
-    def clear_after_factory_reset(self) -> None:
-        """Clear cached runtime state after factory-reset database changes commit."""
-
-        if self._status is not EngineStatus.STOPPED or self._has_running_jobs():
-            raise RuntimeError("engine must be stopped and idle before clearing runtime state")
-        for runtime in self._runtimes.values():
-            runtime.clear_jobs()
-        self._machine_pause_requested.clear()
-        self._machine_fault_holds.clear()
-        self._block_reasons.clear()
-        self._status = EngineStatus.STOPPED
-        self._pacing = ProductionPacing(
-            simulation_speed=self._pacing.simulation_speed
-        )
-        self.state_manager.clear_after_factory_reset(self._now())
 
     def advance(self, real_elapsed_seconds: Real) -> float:
         """Advance deterministically; return simulated seconds actually elapsed."""
@@ -928,6 +2120,7 @@ class ProductionEngine:
         from lampline.core.demo_bootstrap import DemoInventoryService
         from lampline.core.settings import (
             SimulationSettingsStore,
+            automatic_final_test_outcome,
             default_final_test_results,
         )
 
@@ -942,22 +2135,85 @@ class ProductionEngine:
                 clock=self._clock,
             ).replenish_low_stock()
         if settings.auto_qc:
+            for runtime in self._runtimes.values():
+                for job in runtime.jobs:
+                    if (
+                        job.kind is JobKind.COMPONENT
+                        and job.status is RuntimeJobStatus.WAITING_REWORK
+                        and job.subject_id is not None
+                    ):
+                        self.complete_component_rework(
+                            job.subject_id,
+                            "Automated demo repair and dimensional adjustment",
+                            repaired_at=self._now(),
+                        )
             for pending in self.pending_component_inspections():
-                if not self.quality.inspection_history(pending.batch_id):
-                    self.submit_component_inspection(
-                        pending.batch_id,
-                        InspectionOutcome.PASS,
-                        inspected_at=self._now(),
+                job = self._component_job(pending.batch_id)
+                history = self.quality.inspection_history(pending.batch_id)
+                awaiting_reinspection = any(
+                    record.status.value == "AWAITING_REINSPECTION"
+                    for record in self.rework.rework_history(pending.batch_id)
+                )
+                if history and not awaiting_reinspection:
+                    continue
+                if job.component_batch is None or job.component_type is None:
+                    raise ValueError("automatic QC is missing its component batch")
+                repaired = bool(history and awaiting_reinspection)
+                measurements = self.quality.simulated_measurements(
+                    job.component_batch, repaired=repaired
+                )
+                criteria = self.quality.inspection_criteria(job.component_type)
+                outcome, defect_reason, repairable = (
+                    self.quality.evaluate_measurements(
+                        job.component_type,
+                        measurements,
+                        repaired=repaired,
                     )
+                )
+                self.submit_component_inspection(
+                    pending.batch_id,
+                    outcome,
+                    defect_description=(
+                        "" if outcome is InspectionOutcome.PASS else defect_reason
+                    ),
+                    defect_reason=(
+                        "" if outcome is InspectionOutcome.PASS else defect_reason
+                    ),
+                    repairable=repairable,
+                    measured_values=measurements,
+                    inspection_criteria=criteria,
+                    inspected_at=self._now(),
+                )
         if settings.auto_final_test:
+            for order in self.list_orders():
+                if order.status is ProductionOrderStatus.WAITING_FINAL_REWORK:
+                    self.resubmit_after_final_rework(order.order_id)
             for pending in self.pending_final_tests():
-                if not self.final_testing.test_history(pending.lamp_id):
-                    self.submit_final_test_results(
-                        pending.order_id,
-                        default_final_test_results(pending.variant),
-                        FinalTestOutcome.PASS,
-                        tested_at=self._now(),
-                    )
+                history = self.final_testing.test_history(pending.lamp_id)
+                previously_reworked = bool(
+                    history
+                    and history[-1].outcome is FinalTestOutcome.REWORK_REQUIRED
+                )
+                if history and not previously_reworked:
+                    continue
+                criteria = self.final_testing.get_criteria(pending.variant)
+                results = default_final_test_results(
+                    pending.variant,
+                    criteria,
+                    repaired=previously_reworked,
+                )
+                outcome, defect_reason = automatic_final_test_outcome(
+                    results,
+                    criteria,
+                    previously_reworked=previously_reworked,
+                )
+                self.submit_final_test_results(
+                    pending.order_id,
+                    results,
+                    outcome,
+                    defect_reason=defect_reason,
+                    tested_at=self._now(),
+                )
 
     def actual_output_count(self) -> int:
         """Return the count of genuinely packaged lamps from persistent records."""
@@ -998,6 +2254,8 @@ class ProductionEngine:
         defect_description: str = "",
         defect_reason: str = "",
         repairable: Optional[bool] = None,
+        measured_values: Optional[Mapping[str, object]] = None,
+        inspection_criteria: Optional[Mapping[str, object]] = None,
         inspected_at: Optional[datetime] = None,
     ) -> QualityInspection:
         """Persist an explicit QC decision and route approved/failed batches."""
@@ -1034,6 +2292,7 @@ class ProductionEngine:
             )
 
         disposition = self.rework.process_inspection(inspection)
+        replacement_queued = False
         if inspection.outcome is InspectionOutcome.PASS:
             try:
                 component_bin = self.inventory.deposit(batch_id, job.component_type)
@@ -1067,22 +2326,26 @@ class ProductionEngine:
                     },
                 )
         elif inspection.outcome is InspectionOutcome.REWORK_REQUIRED:
-            job.status = RuntimeJobStatus.WAITING_REWORK
+            if isinstance(disposition, ScrapRecord):
+                job.status = RuntimeJobStatus.SCRAPPED
+                replacement_queued = self._queue_replacement_component(job)
+            else:
+                job.status = RuntimeJobStatus.WAITING_REWORK
         else:
             job.status = RuntimeJobStatus.SCRAPPED
-            self._queue_replacement_component(job)
+            replacement_queued = self._queue_replacement_component(job)
 
         self._persist_job(job)
-        self._set_order_status(
-            job.order_id,
+        order_status = (
             ProductionOrderStatus.COMPONENTS_IN_PROGRESS
-            if inspection.outcome is InspectionOutcome.SCRAP_REQUIRED
-            else (
-                ProductionOrderStatus.WAITING_REWORK
-                if inspection.outcome is InspectionOutcome.REWORK_REQUIRED
-                else ProductionOrderStatus.WAITING_QC
-            ),
+            if replacement_queued
+            else ProductionOrderStatus.SCRAPPED
+        ) if job.status is RuntimeJobStatus.SCRAPPED else (
+            ProductionOrderStatus.WAITING_REWORK
+            if job.status is RuntimeJobStatus.WAITING_REWORK
+            else ProductionOrderStatus.WAITING_QC
         )
+        self._set_order_status(job.order_id, order_status)
         self._record_event(
             "quality.component_inspected",
             {
@@ -1095,6 +2358,12 @@ class ProductionEngine:
                     disposition.rework_id
                     if isinstance(disposition, ReworkRecord)
                     else getattr(disposition, "scrap_id", None)
+                ),
+                "measured_values": (
+                    None if measured_values is None else dict(measured_values)
+                ),
+                "inspection_criteria": (
+                    None if inspection_criteria is None else dict(inspection_criteria)
                 ),
             },
         )
@@ -1160,6 +2429,9 @@ class ProductionEngine:
     ) -> FinalTestRecord:
         """Persist explicit M06 results; only PASS queues packaging."""
 
+        order = self.get_order(order_id)
+        if order is None or order.status is ProductionOrderStatus.ABORTED:
+            raise ValueError(f"order {order_id} is not eligible for final testing")
         job = next(
             (
                 candidate
@@ -1804,10 +3076,40 @@ class ProductionEngine:
                     order_id, ProductionOrderStatus.COMPONENTS_READY
                 )
 
-    def _queue_replacement_component(self, failed_job: RuntimeJob) -> None:
+    def _queue_replacement_component(self, failed_job: RuntimeJob) -> bool:
         if failed_job.component_type is None:
             raise ValueError("scrapped runtime job has no component type")
         now = self._now()
+        with self.database.read_connection() as connection:
+            previous_scraps = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM machine_runtime_jobs
+                    WHERE order_id = ? AND job_type = 'COMPONENT'
+                        AND component_type = ? AND status = 'SCRAPPED'
+                        AND job_id != ?
+                    """,
+                    (
+                        failed_job.order_id,
+                        failed_job.component_type.value,
+                        failed_job.job_id,
+                    ),
+                ).fetchone()[0]
+            )
+        if previous_scraps >= 1:
+            self._set_order_status(
+                failed_job.order_id, ProductionOrderStatus.SCRAPPED
+            )
+            self._record_event(
+                "production.component_replacement_limit_reached",
+                {
+                    "order_id": failed_job.order_id,
+                    "component_type": failed_job.component_type.value,
+                    "scrapped_batch_id": failed_job.subject_id,
+                    "replacement_limit": 1,
+                },
+            )
+            return False
         route = next(
             route
             for route in self.configuration.component_routes
@@ -1842,10 +3144,14 @@ class ProductionEngine:
                 ),
             )
         self._runtimes[route.machine_id].enqueue(replacement)
+        return True
 
     def _create_downstream_job(
         self, order_id: str, kind: JobKind, machine_id: str, subject_id: str
     ) -> str:
+        order = self.get_order(order_id)
+        if order is None or order.status is ProductionOrderStatus.ABORTED:
+            raise ValueError(f"order {order_id} is aborted and cannot proceed downstream")
         job = self._create_runtime_job(
             order_id, kind, machine_id, subject_id, status=RuntimeJobStatus.QUEUED
         )
@@ -1936,6 +3242,11 @@ class ProductionEngine:
     def _complete_packaging(self, job: RuntimeJob) -> None:
         if job.subject_id is None:
             raise ValueError("packaging job is missing a finished lamp ID")
+        order = self.get_order(job.order_id)
+        if order is None or order.status is ProductionOrderStatus.ABORTED:
+            job.status = RuntimeJobStatus.SCRAPPED
+            self._persist_job(job)
+            return
         existing = self.packaging.get_package(job.subject_id)
         if existing is not None:
             package = existing
@@ -2318,9 +3629,9 @@ class ProductionEngine:
                 item.total_elapsed_seconds,
                 item.interrupted_at.isoformat(),
                 item.reason,
-                None,
-                None,
-                "",
+                None if item.resolved_at is None else item.resolved_at.isoformat(),
+                item.disposition,
+                item.inspection_notes,
                 item.fault_id,
             ),
         )

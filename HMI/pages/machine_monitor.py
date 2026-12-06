@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QGridLayout,
+    QLabel,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
 from HMI.widgets.machine_card import MachineCard
 
@@ -16,8 +22,8 @@ class MachineMonitorPage(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("page_machine_monitoring")
-        self.layout = QGridLayout(self)
-        self.layout.setContentsMargins(20, 18, 20, 20)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(20, 18, 20, 20)
         self.cards: list[MachineCard] = []
         title = QLabel("Machine Monitoring", self)
         title.setObjectName("page_title")
@@ -25,8 +31,23 @@ class MachineMonitorPage(QWidget):
             "Live machine states and work-in-progress from ProductionEngine.", self
         )
         subtitle.setObjectName("page_subtitle")
-        self.layout.addWidget(title, 0, 0, 1, 2)
-        self.layout.addWidget(subtitle, 1, 0, 1, 2)
+        root_layout.addWidget(title)
+        root_layout.addWidget(subtitle)
+
+        self.cards_scroll = QScrollArea(self)
+        self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.cards_container = QWidget(self.cards_scroll)
+        self.cards_layout = QGridLayout(self.cards_container)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setHorizontalSpacing(12)
+        self.cards_layout.setVerticalSpacing(12)
+        self.cards_layout.setColumnStretch(0, 1)
+        self.cards_layout.setColumnStretch(1, 1)
+        self.cards_scroll.setWidget(self.cards_container)
+        root_layout.addWidget(self.cards_scroll, 1)
 
     def update_snapshot(self, snapshot: dict[str, object]) -> None:
         """Refresh cards from machine state and job snapshots."""
@@ -38,7 +59,7 @@ class MachineMonitorPage(QWidget):
         ]
         if len(self.cards) != len(machines):
             for card in self.cards:
-                self.layout.removeWidget(card)
+                self.cards_layout.removeWidget(card)
                 card.deleteLater()
             self.cards = []
             for index, machine in enumerate(machines):
@@ -54,7 +75,7 @@ class MachineMonitorPage(QWidget):
                     )
                 )
                 self.cards.append(card)
-                self.layout.addWidget(card, index // 2 + 2, index % 2)
+                self.cards_layout.addWidget(card, index // 2, index % 2)
             return
         for card, machine in zip(self.cards, machines):
             card.update_machine(machine)

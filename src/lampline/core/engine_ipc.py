@@ -124,12 +124,15 @@ class _EngineTCPServer(socketserver.ThreadingTCPServer):
                         "stop",
                         "force_stop",
                         "reset",
-                        "factory_reset",
+                        "inspect_order_clear",
+                        "clear_previous_orders",
                         "pause",
                         "resume",
                         "pause_machine",
                         "set_simulation_speed",
                         "set_auto_demo_mode",
+                        "preview_discard_current_order",
+                        "discard_current_order",
                         "acknowledge_fault",
                         "resolve_fault",
                         "close_notification",
@@ -174,7 +177,6 @@ class EngineControlServer(QObject):
         engine: ProductionEngineInterface,
         *,
         coordinator: object | None = None,
-        reports_directory: str | Path = Path("reports"),
     ) -> None:
         super().__init__()
         if engine.database is not database:
@@ -182,12 +184,9 @@ class EngineControlServer(QObject):
         self._database = database
         self._engine = engine
         self._coordinator = coordinator
-        self._reports_directory = Path(reports_directory)
         self._token = uuid4().hex
         self._server: _EngineTCPServer | None = None
         self._server_thread: threading.Thread | None = None
-        self._factory_reset_lock = threading.Lock()
-        self._completed_factory_reset_requests: dict[str, dict[str, object]] = {}
         self.release_requested.connect(self._handle_release_on_engine_thread)
         self.control_requested.connect(self._handle_control_on_engine_thread)
 
@@ -297,6 +296,31 @@ class EngineControlServer(QObject):
     def _execute_control(self, request: dict[str, object]) -> dict[str, object]:
         operation = str(request.get("operation", ""))
         engine = self._engine
+        if operation == "inspect_order_clear":
+            order_count, blockers = engine.order_clear_status()  # type: ignore[attr-defined]
+            return {
+                "ok": True,
+                "order_count": order_count,
+                "blockers": blockers,
+            }
+        if operation == "clear_previous_orders":
+            count = engine.clear_previous_orders(  # type: ignore[attr-defined]
+                str(request.get("confirmation", ""))
+            )
+            return {"ok": True, "cleared_order_count": count}
+        if operation == "preview_discard_current_order":
+            if self._coordinator is None:
+                raise RuntimeError("MES order discard is not available")
+            preview = self._coordinator.preview_current_order_discard()  # type: ignore[attr-defined]
+            return {"ok": True, "preview": preview}
+        if operation == "discard_current_order":
+            if self._coordinator is None:
+                raise RuntimeError("MES order discard is not available")
+            result = self._coordinator.discard_current_order(  # type: ignore[attr-defined]
+                str(request.get("customer_order_id", "")),
+                str(request.get("reason", "")),
+            )
+            return {"ok": True, "result": result}
         if operation == "start_production":
             if self._coordinator is not None:
                 result = self._coordinator.start_production(
@@ -315,33 +339,6 @@ class EngineControlServer(QObject):
         if operation == "reset":
             engine.reset()  # type: ignore[attr-defined]
             return {"ok": True, "status": engine.status.value}
-        if operation == "factory_reset":
-            request_id = request.get("request_id")
-            if not isinstance(request_id, str) or not request_id.strip():
-                raise ValueError("factory reset request ID must be a non-empty string")
-            if len(request_id) > 255:
-                raise ValueError("factory reset request ID exceeds 255 characters")
-            if not self._factory_reset_lock.acquire(blocking=False):
-                raise RuntimeError("another factory reset request is already in progress")
-            try:
-                cached = self._completed_factory_reset_requests.get(request_id)
-                if cached is not None:
-                    return dict(cached)
-                from lampline.core.factory_reset import FactoryResetService
-
-                FactoryResetService(
-                    self._database,
-                    engine,  # type: ignore[arg-type]
-                    reports_directory=self._reports_directory,
-                ).reset(str(request.get("confirmation", "")))
-                response = {"ok": True, "status": engine.status.value}
-                self._completed_factory_reset_requests[request_id] = response
-                if len(self._completed_factory_reset_requests) > 128:
-                    oldest = next(iter(self._completed_factory_reset_requests))
-                    del self._completed_factory_reset_requests[oldest]
-                return response
-            finally:
-                self._factory_reset_lock.release()
         if operation == "pause":
             engine.hold()  # type: ignore[attr-defined]
             return {"ok": True, "status": engine.status.value}
@@ -649,17 +646,41 @@ class ProductionEngineClient:
     def reset(self) -> dict[str, object]:
         return self.send_control("reset")
 
-    def factory_reset(
-        self,
-        confirmation: str,
-        *,
-        request_id: str | None = None,
-    ) -> dict[str, object]:
-        return self.send_control(
-            "factory_reset",
-            request_id=request_id,
-            confirmation=confirmation,
+    def order_clear_status(self) -> dict[str, object]:
+        return self.send_control("inspect_order_clear")
+
+    def clear_previous_orders(self, confirmation: str) -> int:
+        response = self.send_control(
+            "clear_previous_orders", confirmation=confirmation
         )
+        count = response.get("cleared_order_count")
+        if not isinstance(count, int) or count < 0:
+            raise EngineUnavailableError(
+                "engine returned an invalid clear-orders response"
+            )
+        return count
+
+    def preview_current_order_discard(self) -> dict[str, object] | None:
+        response = self.send_control("preview_discard_current_order")
+        preview = response.get("preview")
+        if preview is not None and not isinstance(preview, dict):
+            raise EngineUnavailableError(
+                "engine returned an invalid discard preview"
+            )
+        return preview
+
+    def discard_current_order(
+        self, customer_order_id: str, reason: str
+    ) -> dict[str, object]:
+        response = self.send_control(
+            "discard_current_order",
+            customer_order_id=customer_order_id,
+            reason=reason,
+        )
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise EngineUnavailableError("engine returned an invalid discard result")
+        return result
 
     def pause(self) -> dict[str, object]:
         return self.send_control("pause")

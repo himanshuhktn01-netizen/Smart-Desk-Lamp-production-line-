@@ -15,15 +15,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QMetaObject, QObject, QThread, Qt, Signal, Slot
-from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QApplication
 from HMI.main_window import MainWindow
 
 from HMI.mes.main_window import MESMainWindow
 from HMI.mes.workers import create_mes_runtime_services
-from HMI.pages.production_line import ProductionLinePage
 from HMI.workers import create_runtime_services, create_shared_hmi_services
 from lampline.core.auto_production import AutoProductionCoordinator
 from lampline.core.engine import ProductionEngine
+from lampline.core.engine_host import EngineHostRunner
 from lampline.core.engine_ipc import (
     EngineControlServer,
     EngineInstanceLock,
@@ -31,10 +31,13 @@ from lampline.core.engine_ipc import (
     MESProductionGateway,
     ProductionEngineClient,
 )
-from lampline.core.models import LampVariant
+from lampline.core.models import LampVariant, MachineState
+from lampline.core.settings import SimulationSettingsStore
+from lampline.core.snapshot import build_engine_snapshot
 from lampline.mes import MESService
 from lampline.production.assembly import assembly_bom_name
 from lampline.production.packaging import packaging_bom_name
+from lampline.production.stations import PRODUCTION_CONFIGURATION
 from lampline.storage.database import Database, SCHEMA_VERSION
 from lampline.storage.sqlite_driver import sqlite3
 
@@ -53,10 +56,7 @@ class _AuthoritativeEngineWorker(QObject):
     @Slot()
     def initialize(self) -> None:
         try:
-            runtime = create_runtime_services(
-                self.database_path,
-                reports_directory=self.database_path.parent / "reports",
-            )
+            runtime = create_runtime_services(self.database_path)
             runtime.engine_control_server.close()
             coordinator = AutoProductionCoordinator(
                 runtime.engine, MESService(runtime.database, runtime.engine)
@@ -65,7 +65,6 @@ class _AuthoritativeEngineWorker(QObject):
                 runtime.database,
                 runtime.engine,
                 coordinator=coordinator,
-                reports_directory=self.database_path.parent / "reports",
             )
             runtime.engine_control_server.listen()
             runtime.engine.set_simulation_speed(1)
@@ -100,6 +99,38 @@ class _AuthoritativeEngineWorker(QObject):
             self.runtime.engine_control_server.close()
             self.runtime.database.close()
             self.runtime.engine_lock.release()
+        self.closed.emit()
+        thread = self.thread()
+        if isinstance(thread, QThread):
+            thread.quit()
+
+
+class _EngineHostWorker(QObject):
+    ready = Signal()
+    failed = Signal(str)
+    closed = Signal()
+
+    def __init__(self, database_path: Path) -> None:
+        super().__init__()
+        self.database_path = database_path
+        self.runner: EngineHostRunner | None = None
+
+    @Slot()
+    def initialize(self) -> None:
+        try:
+            self.runner = EngineHostRunner(
+                self.database_path, tick_interval_ms=50
+            )
+            self.runner.start_loop()
+            self.ready.emit()
+        except Exception as error:
+            self.failed.emit(str(error))
+
+    @Slot()
+    def shutdown(self) -> None:
+        if self.runner is not None:
+            self.runner.shutdown()
+            self.runner = None
         self.closed.emit()
         thread = self.thread()
         if isinstance(thread, QThread):
@@ -148,9 +179,447 @@ def start_authority(
     return thread, worker
 
 
+def start_engine_host(application: QApplication, database_path: Path):
+    thread = QThread()
+    worker = _EngineHostWorker(database_path)
+    state: dict[str, object] = {}
+    worker.ready.connect(lambda: state.update(ready=True))
+    worker.failed.connect(lambda message: state.update(error=message))
+    thread.started.connect(worker.initialize)
+    worker.moveToThread(thread)
+    thread.finished.connect(worker.deleteLater)
+    thread.start()
+    assert wait_until(
+        application,
+        lambda: state.get("ready") is True or "error" in state,
+    ), "Engine Host did not initialize"
+    assert "error" not in state, state.get("error")
+    return thread, worker
+
+
+def emit_engine_host_tick(runner: EngineHostRunner) -> None:
+    if runner._timer is None:
+        runner.start_loop()
+    assert runner._timer is not None
+    runner._timer.stop()
+    runner._elapsed = None
+    runner._timer.timeout.emit()
+
+
 def _read_scalar(database_path: Path, query: str, parameters: tuple = ()) -> Any:
     with sqlite3.connect(database_path) as connection:
         return connection.execute(query, parameters).fetchone()[0]
+
+
+def _seed_orphan_m06_job(database_path: Path) -> None:
+    job_id = "de37a12e-4999-4595-9260-b15164c8d8ff"
+    order_id = "495d39b1-a75f-434c-bf54-96218981c2cc"
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+    station = PRODUCTION_CONFIGURATION.station("M06")
+    assert station is not None
+    elapsed_before_operation = sum(
+        operation.duration_seconds for operation in station.operations[:4]
+    )
+    with Database(database_path) as database:
+        ProductionEngine(database)
+        with database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO production_orders
+                    (order_id, variant, status, requested_at, updated_at,
+                     shipping_information_json)
+                VALUES (?, 'Smart', 'TESTING', ?, ?, '{}')
+                """,
+                (order_id, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO machine_runtime_jobs
+                    (job_id, order_id, machine_id, job_type, component_type,
+                     subject_id, status, operation_index, operation_elapsed_seconds,
+                     total_elapsed_seconds, created_at, updated_at)
+                VALUES (?, ?, 'M06', 'FINAL_TEST', NULL, ?, 'INTERRUPTED', 4, 0,
+                        ?, ?, ?)
+                """,
+                (job_id, order_id, job_id, elapsed_before_operation, now, now),
+            )
+            connection.execute(
+                "UPDATE machines SET state = ? WHERE machine_id = 'M06'",
+                (MachineState.BLOCKED_WAITING.value,),
+            )
+
+
+def test_engine_host_logs_tick_failures_and_shutdown_context(
+    application: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_path = tmp_path / "engine-host-log.db"
+    runner = EngineHostRunner(database_path, tick_interval_ms=50)
+    restarted: EngineHostRunner | None = None
+    try:
+        assert runner.engine is not None
+        runner.engine.request_production(
+            LampVariant.BASIC,
+            shipping_information={"source": "host tick failure recovery"},
+        )
+        runner.engine.start()
+
+        def fail_advance(_elapsed: float) -> None:
+            raise RuntimeError("injected tick diagnostic")
+
+        def unexpected_force_stop(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("an engine tick failure must not force-stop work")
+
+        monkeypatch.setattr(runner.engine, "advance", fail_advance)
+        monkeypatch.setattr(runner.engine, "force_stop", unexpected_force_stop)
+        runner._elapsed = None
+        runner._on_tick()
+        assert runner.engine.status.value == "RUNNING"
+        assert runner.database is not None
+        with runner.database.read_connection() as connection:
+            persisted_status = connection.execute(
+                "SELECT status FROM engine_runtime_state WHERE singleton_id = 1"
+            ).fetchone()["status"]
+            active_job_count = connection.execute(
+                "SELECT COUNT(*) FROM machine_runtime_jobs WHERE status = 'RUNNING'"
+            ).fetchone()[0]
+            failure = connection.execute(
+                "SELECT details_json FROM factory_events "
+                "WHERE event_type = 'system.engine_execution_failed' "
+                "ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+        assert persisted_status == "RUNNING"
+        assert active_job_count > 0
+        assert failure is not None
+        assert "no force-stop issued" in failure["details_json"]
+        log_path = database_path.parent / "logs" / "engine-host.log"
+        assert log_path.is_file()
+        log_text = log_path.read_text(encoding="utf-8")
+        assert "Engine tick failed" in log_text
+        assert "injected tick diagnostic" in log_text
+        assert "Traceback" in log_text
+    finally:
+        runner.shutdown("logging regression complete")
+    assert "Engine Host shutdown" in log_path.read_text(encoding="utf-8")
+    restarted = EngineHostRunner(database_path, tick_interval_ms=50)
+    try:
+        assert restarted.engine is not None
+        assert restarted.database is not None
+        assert restarted.engine.status.value == "STOPPED"
+        assert build_engine_snapshot(restarted.database, restarted.engine)[
+            "engine_diagnostic"
+        ] is None
+        with restarted.database.read_connection() as connection:
+            recovered = connection.execute(
+                "SELECT 1 FROM factory_events "
+                "WHERE event_type = 'system.engine_recovered' LIMIT 1"
+            ).fetchone()
+            queued_job_count = connection.execute(
+                "SELECT COUNT(*) FROM machine_runtime_jobs WHERE status = 'QUEUED'"
+            ).fetchone()[0]
+            aborted_order_count = connection.execute(
+                "SELECT COUNT(*) FROM production_orders WHERE status = 'ABORTED'"
+            ).fetchone()[0]
+            resumed_interruption_count = connection.execute(
+                "SELECT COUNT(*) FROM machine_interruption_records "
+                "WHERE disposition = 'RESUMED'"
+            ).fetchone()[0]
+        assert recovered is not None
+        assert queued_job_count > 0
+        assert aborted_order_count == 0
+        assert resumed_interruption_count > 0
+    finally:
+        restarted.shutdown("recovery regression complete")
+
+
+def test_coordinator_failure_retries_without_stopping_engine(
+    application: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = EngineHostRunner(tmp_path / "coordinator-failure.db")
+    try:
+        assert runner.engine is not None
+        assert runner.coordinator is not None
+        assert runner.database is not None
+        runner.engine.start()
+        advance_calls: list[float] = []
+        monkeypatch.setattr(
+            runner.engine, "advance", lambda elapsed: advance_calls.append(elapsed)
+        )
+        coordinator_calls: list[str] = []
+
+        def fail_coordinator() -> None:
+            coordinator_calls.append("failed")
+            raise RuntimeError("injected coordinator failure")
+
+        def unexpected_force_stop(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("a coordinator error must not force-stop work")
+
+        monkeypatch.setattr(runner.coordinator, "on_tick", fail_coordinator)
+        monkeypatch.setattr(runner.engine, "force_stop", unexpected_force_stop)
+        runner._elapsed = None
+        runner._on_tick()
+        assert runner.engine.status.value == "RUNNING"
+        assert runner._coordinator_failure_count == 1
+        assert len(advance_calls) == 1
+
+        runner._on_tick()
+        assert runner.engine.status.value == "RUNNING"
+        assert len(coordinator_calls) == 1
+        assert len(advance_calls) == 2
+        diagnostic = build_engine_snapshot(runner.database, runner.engine)[
+            "engine_diagnostic"
+        ]
+        assert diagnostic is not None
+        assert diagnostic["source"] == "system.coordinator_failed"
+        assert diagnostic["message"] == "injected coordinator failure"
+
+        for _ in range(8):
+            runner._coordinator_retry_at = 0.0
+            runner._on_tick()
+        assert runner._coordinator_failure_count == 9
+        assert runner._coordinator_retry_delay_seconds == 30.0
+
+        monkeypatch.setattr(
+            runner.coordinator,
+            "on_tick",
+            lambda: coordinator_calls.append("recovered"),
+        )
+        runner._coordinator_retry_at = 0.0
+        runner._on_tick()
+        assert runner._coordinator_failure_count == 0
+        assert coordinator_calls == ["failed"] * 9 + ["recovered"]
+        assert build_engine_snapshot(runner.database, runner.engine)[
+            "engine_diagnostic"
+        ] is None
+    finally:
+        runner.shutdown("coordinator retry regression complete")
+
+
+def test_engine_host_completes_two_lamp_mes_order_without_real_time_waits(
+    application: QApplication, tmp_path: Path
+) -> None:
+    database_path = tmp_path / "two-lamp-mes-order.db"
+    with Database(database_path) as database:
+        SimulationSettingsStore(database).update_settings(
+            auto_demo_mode=True, auto_demo_orders=False
+        )
+        engine = ProductionEngine(database, auto_demo_mode=True)
+        mes = MESService(database, engine)
+        customer = mes.create_customer(
+            "Two Lamp Test Customer", {"email": "two-lamps@example.test"}
+        )
+        order = mes.create_customer_order(
+            customer.customer_id,
+            datetime.now(timezone.utc) + timedelta(days=1),
+            [{"variant": LampVariant.BASIC, "quantity": 2}],
+        )
+        mes.confirm_customer_order(order.customer_order_id)
+
+    runner = EngineHostRunner(database_path, tick_interval_ms=30_000)
+    try:
+        assert runner.engine is not None
+        assert runner.coordinator is not None
+        assert runner.database is not None
+        runner._elapsed = None
+        runner.coordinator.start_production("BASIC_ONLY")
+        current_order = build_engine_snapshot(
+            runner.database, runner.engine
+        )["current_order"]
+        assert isinstance(current_order, dict)
+        assert current_order["customer_order_id"] == order.customer_order_id
+        assert current_order["planned_quantity"] == 2
+        assert current_order["actual_completed_quantity"] == 0
+        status = "CONFIRMED"
+        for _ in range(40):
+            emit_engine_host_tick(runner)
+            with runner.database.read_connection() as connection:
+                status = connection.execute(
+                    "SELECT status FROM mes_customer_orders "
+                    "WHERE customer_order_id = ?",
+                    (order.customer_order_id,),
+                ).fetchone()["status"]
+            if status == "COMPLETED" and runner.engine.status.value == "STOPPED":
+                break
+        assert status == "COMPLETED"
+        assert runner.engine.status.value == "STOPPED"
+        assert runner.engine.actual_output_count() == 2
+        with runner.database.read_connection() as connection:
+            work_order = connection.execute(
+                """
+                SELECT work.actual_completed_quantity, work.status
+                FROM mes_work_orders AS work
+                WHERE work.customer_order_id = ?
+                """,
+                (order.customer_order_id,),
+            ).fetchone()
+        assert work_order["actual_completed_quantity"] == 2
+        assert work_order["status"] == "COMPLETED"
+    finally:
+        runner.shutdown("two-lamp MES order regression complete")
+
+
+def test_engine_host_completes_full_multi_variant_demo_run(
+    application: QApplication, tmp_path: Path
+) -> None:
+    runner = EngineHostRunner(
+        tmp_path / "full-multi-variant-run.db", tick_interval_ms=30_000
+    )
+    try:
+        assert runner.engine is not None
+        assert runner.coordinator is not None
+        runner._elapsed = None
+        runner.coordinator.start_production("MULTI_VARIANT")
+        for _ in range(160):
+            emit_engine_host_tick(runner)
+            run = runner.coordinator.get_run_snapshot()
+            if (
+                runner.engine.status.value == "STOPPED"
+                and run is not None
+                and run["status"] == "COMPLETED"
+            ):
+                break
+        run = runner.coordinator.get_run_snapshot()
+        assert run is not None
+        assert run["status"] == "COMPLETED"
+        assert run["generated_order_count"] == 10
+        assert run["completed_order_count"] == 10
+        assert run["packaged_quantity"] == 25
+        assert runner.engine.actual_output_count() == 25
+    finally:
+        runner.shutdown("full multi-variant run regression complete")
+
+
+def test_mes_discard_and_replacement_use_the_authoritative_engine_host(
+    application: QApplication, tmp_path: Path
+) -> None:
+    database_path = tmp_path / "host-discard.db"
+    authority_thread, authority = start_engine_host(application, database_path)
+    try:
+        with Database(database_path) as database:
+            client = ProductionEngineClient(database)
+            started = client.start_production("BASIC_ONLY")
+            original_order_id = str(started["created_demo_order_id"])
+            preview = client.preview_current_order_discard()
+            assert preview is not None
+            assert preview["customer_order_id"] == original_order_id
+            discarded = client.discard_current_order(
+                original_order_id, "IPC operator discard regression"
+            )
+            assert discarded["replacement_pending"] is True
+            assert client.start_production("MULTI_VARIANT")["demo_run"]["run_id"] == (
+                started["demo_run"]["run_id"]
+            )
+            with database.read_connection() as connection:
+                orders = connection.execute(
+                    """
+                    SELECT customer_order_id, status, demo_order_number
+                    FROM mes_customer_orders
+                    WHERE demo_run_id = ?
+                    ORDER BY status
+                    """,
+                    (started["demo_run"]["run_id"],),
+                ).fetchall()
+                old_order_status = connection.execute(
+                    "SELECT status FROM mes_customer_orders "
+                    "WHERE customer_order_id = ?",
+                    (original_order_id,),
+                ).fetchone()[0]
+            assert old_order_status == "CANCELLED"
+            assert len(orders) == 2
+            assert any(row["demo_order_number"] == 1 for row in orders)
+            assert not any(
+                row["customer_order_id"] == original_order_id
+                and row["demo_order_number"] is not None
+                for row in orders
+            )
+            client.force_stop("IPC regression cleanup")
+    finally:
+        QMetaObject.invokeMethod(
+            authority, "shutdown", Qt.ConnectionType.QueuedConnection
+        )
+        assert wait_until(application, lambda: not authority_thread.isRunning())
+        authority_thread.wait()
+
+
+def test_engine_host_restart_reconciles_before_scheduler_and_reconnects(
+    application: QApplication, tmp_path: Path
+) -> None:
+    database_path = tmp_path / "host-recovery.db"
+    _seed_orphan_m06_job(database_path)
+    job_id = "de37a12e-4999-4595-9260-b15164c8d8ff"
+    order_id = "495d39b1-a75f-434c-bf54-96218981c2cc"
+    authority_thread, authority = start_engine_host(application, database_path)
+
+    with Database(database_path) as database:
+        client = ProductionEngineClient(database)
+        assert client.get_status() == "STOPPED"
+        assert _read_scalar(
+            database_path,
+            "SELECT status FROM production_orders WHERE order_id = ?",
+            (order_id,),
+        ) == "ABORTED"
+        assert _read_scalar(
+            database_path,
+            "SELECT state FROM machines WHERE machine_id = 'M06'",
+        ) == MachineState.STOPPED.value
+        assert _read_scalar(
+            database_path,
+            "SELECT status FROM machine_runtime_jobs WHERE job_id = ?",
+            (job_id,),
+        ) == "INTERRUPTED"
+        assert _read_scalar(
+            database_path,
+            "SELECT COUNT(*) FROM machine_runtime_jobs WHERE status = 'RUNNING'",
+        ) == 0
+        assert _read_scalar(
+            database_path,
+            "SELECT COUNT(*) FROM machine_interruption_records WHERE job_id = ?",
+            (job_id,),
+        ) == 1
+        audit_count = _read_scalar(
+            database_path,
+            "SELECT COUNT(*) FROM factory_events "
+            "WHERE event_type = 'machine.work_interrupted' "
+            "AND json_extract(details_json, '$.job_id') = ?",
+            (job_id,),
+        )
+        assert audit_count == 1
+
+        QMetaObject.invokeMethod(
+            authority, "shutdown", Qt.ConnectionType.QueuedConnection
+        )
+        assert wait_until(application, lambda: not authority_thread.isRunning())
+        authority_thread.wait()
+        with pytest.raises(EngineUnavailableError):
+            client.get_status()
+
+        authority_thread, authority = start_engine_host(application, database_path)
+        assert client.get_status() == "STOPPED"
+        assert _read_scalar(
+            database_path,
+            "SELECT COUNT(*) FROM machine_interruption_records WHERE job_id = ?",
+            (job_id,),
+        ) == 1
+        assert _read_scalar(
+            database_path,
+            "SELECT COUNT(*) FROM factory_events "
+            "WHERE event_type = 'machine.work_interrupted' "
+            "AND json_extract(details_json, '$.job_id') = ?",
+            (job_id,),
+        ) == audit_count
+        assert _read_scalar(
+            database_path,
+            "SELECT COUNT(*) FROM packaging_records",
+        ) == 0
+
+    QMetaObject.invokeMethod(
+        authority, "shutdown", Qt.ConnectionType.QueuedConnection
+    )
+    assert wait_until(application, lambda: not authority_thread.isRunning())
+    authority_thread.wait()
 
 
 def test_mes_uses_authoritative_engine_and_release_requests_are_idempotent(
@@ -276,181 +745,24 @@ def test_database_lock_blocks_a_second_authoritative_engine(
     lock.release()
 
 
-def test_factory_reset_request_id_is_idempotent(application, tmp_path: Path) -> None:
-    database_path = tmp_path / "factory-reset-idempotency.db"
+def test_clear_previous_orders_uses_authoritative_engine_ipc(
+    application: QApplication, tmp_path: Path
+) -> None:
+    database_path = tmp_path / "clear-orders-ipc.db"
     authority_thread, authority = start_authority(application, database_path)
     try:
         with Database(database_path) as database:
             client = ProductionEngineClient(database)
-            client.force_stop("prepare idempotency test")
-            first = client.factory_reset(
-                "CLEAR ALL DATA", request_id="factory-reset-idempotency-1"
-            )
-            mes = MESService(
-                database,
-                MESProductionGateway(database, client),
-            )
-            customer = mes.create_customer(
-                "Survives duplicate reset", {"email": "duplicate@example.test"}
-            )
-            second = client.factory_reset(
-                "CLEAR ALL DATA", request_id="factory-reset-idempotency-1"
-            )
-            assert second == first
-            assert mes.get_customer(customer.customer_id).name == "Survives duplicate reset"
-    finally:
-        QMetaObject.invokeMethod(
-            authority, "shutdown", Qt.ConnectionType.QueuedConnection
-        )
-        assert wait_until(application, lambda: not authority_thread.isRunning())
-        authority_thread.wait()
-
-
-def test_factory_reset_from_both_hmis_and_mes_production_line_uses_authority(
-    application: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    database_path = tmp_path / "factory-reset-hmis.db"
-    authority_thread, authority = start_authority(
-        application, database_path, start_with_job=False
-    )
-    with Database(database_path) as database:
-        client = ProductionEngineClient(database)
-        with pytest.raises(RuntimeError, match="STOPPED"):
-            client.factory_reset("CLEAR ALL DATA")
-        client.force_stop("prepare factory reset UI test")
-
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        QInputDialog,
-        "getText",
-        lambda *args, **kwargs: ("CLEAR ALL DATA", True),
-    )
-    operator = MainWindow(partial(create_shared_hmi_services, database_path))
-    mes = MESMainWindow(partial(create_mes_runtime_services, database_path))
-    operator.show()
-    mes.show()
-    try:
-        assert wait_until(
-            application,
-            lambda: operator._last_snapshot is not None
-            and mes._snapshot is not None
-            and operator._last_snapshot["engine_status"] == "STOPPED"
-            and mes._snapshot["engine_status"] == "STOPPED",
-        )
-        line_page = next(
-            page for page in mes._pages if isinstance(page, ProductionLinePage)
-        )
-        assert set(line_page.component_cards) == {"M01", "M02", "M03", "M04"}
-        assert set(line_page.downstream_cards) == {"M05", "M06", "M07"}
-
-        operator.factory_reset_button.click()
-        assert wait_until(
-            application,
-            lambda: operator._last_snapshot is not None
-            and operator._last_snapshot["orders"] == []
-            and operator._last_snapshot["demo_run"] is None
-            and not operator._factory_reset_pending,
-        )
-        with Database(database_path) as database:
+            status = client.order_clear_status()
+            assert isinstance(status.get("order_count"), int)
+            assert isinstance(status.get("blockers"), (tuple, list))
+            with pytest.raises(RuntimeError, match="confirmation text"):
+                client.clear_previous_orders("not the exact confirmation")
+            assert client.get_status() == "RUNNING"
             assert _read_scalar(
                 database_path, "SELECT COUNT(*) FROM production_orders"
-            ) == 0
-
-        with Database(database_path) as database:
-            gateway = MESProductionGateway(
-                database, ProductionEngineClient(database)
-            )
-            mes_service = MESService(database, gateway)
-            customer = mes_service.create_customer(
-                "Reset UI Customer", {"email": "reset-ui@example.test"}
-            )
-            order = mes_service.create_customer_order(
-                customer.customer_id,
-                datetime.now(timezone.utc) + timedelta(days=5),
-                [{"variant": "Smart", "quantity": 1}],
-            )
-            assert order.customer_order_id
-        assert wait_until(
-            application,
-            lambda: mes._snapshot is not None
-            and len(mes._snapshot["customer_orders"]) == 1,
-        )
-
-        mes.factory_reset_button.click()
-        assert wait_until(
-            application,
-            lambda: mes._snapshot is not None
-            and not mes._snapshot["customer_orders"]
-            and mes._snapshot["demo_run"] is None
-            and not mes._factory_reset_pending,
-        )
-        assert operator._last_snapshot["orders"] == []
-        with Database(database_path) as database:
-            assert _read_scalar(
-                database_path, "SELECT COUNT(*) FROM mes_customer_orders"
-            ) == 0
-            assert _read_scalar(
-                database_path, "SELECT COUNT(*) FROM demo_production_runs"
-            ) == 0
-
-        mes.start_production_button.click()
-        assert wait_until(
-            application,
-            lambda: mes._snapshot is not None
-            and mes._snapshot["engine_status"] == "RUNNING"
-            and isinstance(mes._snapshot.get("demo_run"), dict)
-            and mes._snapshot["demo_run"]["generated_order_count"] == 1,
-        ), (
-            f"error={mes.error_banner.text()!r}, pending={mes._pending_actions!r}, "
-            f"status={mes._snapshot.get('engine_status') if mes._snapshot else None}, "
-            f"run={mes._snapshot.get('demo_run') if mes._snapshot else None}, "
-            f"start_enabled={mes.start_production_button.isEnabled()}"
-        )
-        assert mes._snapshot["demo_run"]["profile"] == "MULTI_VARIANT"
-        assert len(mes._snapshot["bins"]) == 4
-        assert {item["machine_id"] for item in mes._snapshot["machines"]} == {
-            "M01",
-            "M02",
-            "M03",
-            "M04",
-            "M05",
-            "M06",
-            "M07",
-        }
-        mes.navigate_to(1)
-        assert "Basic" in line_page.production_summary_label.text()
-        assert "Customer order" in line_page.production_summary_label.text()
-        assert line_page.component_cards["M01"].name_label.text().startswith("M01")
-        machine_snapshot = next(
-            item for item in mes._snapshot["machines"] if item["machine_id"] == "M01"
-        )
-        assert line_page.component_cards["M01"].badge.text() == str(
-            machine_snapshot["state"]
-        ).replace("_", " ").title()
-        assert all(
-            str(item["component"]) in line_page.bin_detail.text()
-            for item in mes._snapshot["bins"]
-        )
+            ) == 1
     finally:
-        with Database(database_path) as database:
-            client = ProductionEngineClient(database)
-            if client.get_status() != "STOPPED":
-                client.force_stop("factory reset UI test cleanup")
-        operator.close()
-        mes.close()
-        assert wait_until(application, lambda: not operator.worker_thread.isRunning())
-        assert wait_until(application, lambda: not mes.worker_thread.isRunning())
         QMetaObject.invokeMethod(
             authority, "shutdown", Qt.ConnectionType.QueuedConnection
         )

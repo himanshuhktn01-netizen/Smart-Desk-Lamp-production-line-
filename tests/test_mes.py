@@ -762,13 +762,16 @@ def test_work_order_hold_interruption_event_and_duplicate_processing(mes):
     assert first_count > 0
     assert second_count == 0
     tracking = service.tracking.get_tracking(work_order.work_order_id)
-    assert tracking.status is WorkOrderStatus.IN_PROGRESS
-    assert tracking.current_stage == "Interrupted"
+    assert tracking.status is WorkOrderStatus.ON_HOLD
+    assert tracking.current_stage == "Aborted / unfinished"
+    assert engine.get_order(engine_order_id).status.value == "ABORTED"
     assert engine.get_order(engine_order_id) is not None
-    assert any(
-        item["stage"] == "Interrupted"
+    stages = {
+        item["stage"]
         for item in service.work_orders.status_history(work_order.work_order_id)
-    )
+    }
+    assert "Interrupted" in stages
+    assert "Aborted / unfinished" in stages
 
 
 def test_component_qc_rework_and_scrap_traceability(mes):

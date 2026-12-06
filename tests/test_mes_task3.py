@@ -12,6 +12,7 @@ from lampline.production.quality import InspectionOutcome
 from lampline.production.stations import PRODUCTION_CONFIGURATION
 from lampline.reporting import (
     MESReportingService,
+    ReportExportError,
     ReportFormat,
     ReportType,
 )
@@ -484,6 +485,47 @@ def test_variant_daily_and_weekly_report_calculations_use_persisted_records(tmp_
         assert service.reporting.export(
             ReportType.DAILY_PRODUCTION, "csv", day=FIXED_TIME.date()
         ).exists()
+    finally:
+        database.close()
+
+
+def test_report_export_uses_custom_save_location_and_preserves_filename(tmp_path):
+    database, _engine, service, order, _work, _ids = create_order_service(tmp_path)
+    try:
+        custom_directory = tmp_path / "custom-reports"
+        for file_format in (
+            ReportFormat.PDF,
+            ReportFormat.CSV,
+            ReportFormat.XLSX,
+        ):
+            default_path = service.reporting.export_customer_order_report(
+                order.customer_order_id, file_format
+            )
+            custom_path = service.reporting.export(
+                ReportType.CUSTOMER_ORDER,
+                file_format,
+                output_directory=custom_directory,
+                customer_order_id=order.customer_order_id,
+            )
+            assert custom_path.parent == custom_directory
+            assert custom_path.name == default_path.name
+            assert custom_path.is_file()
+    finally:
+        database.close()
+
+
+def test_report_export_rejects_a_save_location_that_is_not_a_folder(tmp_path):
+    database, _engine, service, order, _work, _ids = create_order_service(tmp_path)
+    try:
+        not_a_folder = tmp_path / "not-a-folder"
+        not_a_folder.write_text("not a folder", encoding="utf-8")
+        with pytest.raises(ReportExportError, match="invalid report save location"):
+            service.reporting.export(
+                ReportType.CUSTOMER_ORDER,
+                ReportFormat.CSV,
+                output_directory=not_a_folder,
+                customer_order_id=order.customer_order_id,
+            )
     finally:
         database.close()
 

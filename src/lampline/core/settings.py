@@ -12,7 +12,10 @@ from datetime import datetime, timezone
 from typing import Mapping
 
 from lampline.core.models import LampVariant
-from lampline.production.final_testing import OperationTestResult
+from lampline.production.final_testing import (
+    FinalTestOutcome,
+    OperationTestResult,
+)
 from lampline.storage.database import Database
 
 
@@ -181,18 +184,134 @@ DEFAULT_FINAL_TEST_CRITERIA: Mapping[LampVariant, Mapping[str, Mapping[str, obje
 }
 
 
-def default_final_test_results(variant: LampVariant) -> dict[str, OperationTestResult]:
-    """Build deterministic PASS operation test results for automatic demo mode."""
+def default_final_test_results(
+    variant: LampVariant,
+    criteria: Mapping[str, Mapping[str, object]] | None = None,
+    *,
+    repaired: bool = False,
+) -> dict[str, OperationTestResult]:
+    """Generate simulated measurements and derive each result from its limits."""
 
-    criteria = DEFAULT_FINAL_TEST_CRITERIA[variant]
-    return {
-        operation_name: OperationTestResult(
-            measured_values={**dict(spec), "demo_auto_verified": True},
-            passed=True,
-            defect_reason="",
-        )
-        for operation_name, spec in criteria.items()
+    configured = criteria or DEFAULT_FINAL_TEST_CRITERIA[variant]
+    healthy_values: dict[str, object] = {
+        "voltage_v": 5.0,
+        "lumens": {
+            LampVariant.BASIC: 400,
+            LampVariant.SMART: 600,
+            LampVariant.PREMIUM: 850,
+        }[variant],
+        "wobble_mm": 0.4,
+        "usb_c_power_ok": True,
+        "usb_c_charging_ok": True,
+        "surface_defects": 0,
+        "manual_switch_ok": True,
+        "touch_dimmer_ok": True,
+        "cct_ok": True,
+        "ambient_sensor_ok": True,
+        "battery_health_pct": 100,
     }
+    results: dict[str, OperationTestResult] = {}
+    for operation_name, operation_criteria in configured.items():
+        measurements: dict[str, object] = {}
+        constraints: dict[str, dict[str, object]] = {}
+        exact_values: dict[str, object] = {}
+        for key, expected in operation_criteria.items():
+            if key in {"note", "repairable", "scrap_on_failure"}:
+                continue
+            if key.startswith("min_"):
+                constraints.setdefault(key[4:], {})["minimum"] = expected
+            elif key.startswith("max_"):
+                constraints.setdefault(key[4:], {})["maximum"] = expected
+            else:
+                exact_values[key] = expected
+
+        for metric, limits in constraints.items():
+            measured = healthy_values.get(metric)
+            minimum = limits.get("minimum")
+            maximum = limits.get("maximum")
+            if repaired:
+                if (
+                    isinstance(minimum, (int, float))
+                    and not isinstance(minimum, bool)
+                    and isinstance(maximum, (int, float))
+                    and not isinstance(maximum, bool)
+                    and minimum <= maximum
+                ):
+                    measured = (minimum + maximum) / 2
+                elif isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
+                    measured = minimum
+                elif isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+                    measured = maximum
+            if measured is None:
+                measured = (
+                    minimum
+                    if minimum is not None
+                    else maximum
+                )
+            measurements[metric] = measured
+        for key, expected in exact_values.items():
+            measured = healthy_values.get(key, expected)
+            if repaired:
+                measured = expected
+            measurements[key] = measured
+
+        failed_metrics: list[str] = []
+        for metric, limits in constraints.items():
+            measured = measurements.get(metric)
+            minimum = limits.get("minimum")
+            maximum = limits.get("maximum")
+            if (
+                not isinstance(measured, (int, float))
+                or isinstance(measured, bool)
+                or (minimum is not None and measured < minimum)
+                or (maximum is not None and measured > maximum)
+            ):
+                failed_metrics.append(metric)
+        failed_metrics.extend(
+            key for key, expected in exact_values.items()
+            if measurements.get(key) != expected
+        )
+        reason = (
+            ""
+            if not failed_metrics
+            else "Configured test limits failed: " + ", ".join(failed_metrics)
+        )
+        results[operation_name] = OperationTestResult(
+            measured_values=measurements,
+            passed=not failed_metrics,
+            defect_reason=reason,
+        )
+    return results
+
+
+def automatic_final_test_outcome(
+    results: Mapping[str, OperationTestResult],
+    criteria: Mapping[str, Mapping[str, object]],
+    *,
+    previously_reworked: bool = False,
+) -> tuple[FinalTestOutcome, str]:
+    """Classify failed measured tests as reworkable or terminal scrap."""
+
+    failed_operations = [
+        name for name, result in results.items() if not result.passed
+    ]
+    if not failed_operations:
+        return FinalTestOutcome.PASS, ""
+    non_repairable = previously_reworked or any(
+        criteria.get(name, {}).get("repairable") is False
+        or criteria.get(name, {}).get("scrap_on_failure") is True
+        for name in failed_operations
+    )
+    defect_reason = "; ".join(
+        results[name].defect_reason or f"{name} failed configured criteria"
+        for name in failed_operations
+    )
+    return (
+        FinalTestOutcome.SCRAP_REQUIRED
+        if non_repairable
+        else FinalTestOutcome.REWORK_REQUIRED,
+        defect_reason,
+    )
 
 
 class SimulationSettingsStore:

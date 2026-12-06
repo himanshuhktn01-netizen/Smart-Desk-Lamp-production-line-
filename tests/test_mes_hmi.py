@@ -15,6 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from HMI.mes.main_window import MESMainWindow, PAGE_LABELS
@@ -241,13 +242,67 @@ def test_customer_order_queue_and_report_actions_run_in_worker(
     assert len(window._snapshot["queue"]) == 2
 
     reports = next(page for page in window._pages if isinstance(page, ReportsPage))
+    assert reports.save_location.text() == "reports"
+    reports.save_location.setText(str(tmp_path / "reports"))
+    reports.save_location.clear()
+    reports._export()
+    assert "Enter a folder path" in reports.feedback.text()
+    reports.save_location.setText(str(tmp_path / "reports"))
     reports.report_type.setCurrentText("product-variant")
     reports.file_format.setCurrentText("CSV")
     reports.export_button.click()
     assert wait_until(application, lambda: "Report exported:" in reports.feedback.text())
     report_path = Path(reports.feedback.text().split("Report exported: ", 1)[1])
     assert report_path.is_file()
+    assert report_path.parent == tmp_path / "reports"
+
+    invalid_location = tmp_path / "not-a-folder"
+    invalid_location.write_text("not a folder", encoding="utf-8")
+    reports.save_location.setText(str(invalid_location))
+    reports.export_button.click()
+    assert wait_until(
+        application,
+        lambda: "invalid report save location" in reports.feedback.text(),
+    )
+    assert reports.export_button.isEnabled()
     window.close()
+
+
+def test_customer_order_copy_id_button(application: QApplication) -> None:
+    page = CustomerOrdersPage()
+    page.set_table(
+        (
+            "Customer order",
+            "Customer",
+            "Variants / quantities",
+            "Delivery",
+            "Status",
+            "Type",
+        ),
+        (
+            (
+                "21a30e63-b8fe-48a7-8c18-6129b7101111",
+                "Example customer",
+                "Basic: 1",
+                "2026-12-07",
+                "Confirmed",
+                "Customer",
+            ),
+        ),
+    )
+    page.table.item(0, 0).setData(
+        Qt.ItemDataRole.UserRole,
+        "21a30e63-b8fe-48a7-8c18-6129b7101111",
+    )
+    page.table.selectRow(0)
+    page._selection_changed()
+
+    assert page.copy_id_button.isEnabled()
+    page.copy_id_button.click()
+
+    assert QGuiApplication.clipboard().text() == "21a30e63-b8fe-48a7-8c18-6129b7101111"
+    assert page.copy_confirmation.text() == "ID copied"
+    page.deleteLater()
 
 
 def test_demo_order_delete_controls_confirm_and_refresh(
@@ -296,6 +351,56 @@ def test_demo_order_delete_controls_confirm_and_refresh(
     assert page.clear_cancelled_demos_button.isEnabled()
     page.clear_cancelled_demos_button.click()
     assert wait_until(application, lambda: not window._snapshot["customer_orders"])
+    window.close()
+
+
+def test_mes_dashboard_excludes_cancelled_demand_and_refresh_creates_no_orders(
+    application: QApplication, tmp_path: Path
+) -> None:
+    database_path = tmp_path / "dashboard-cancelled.db"
+    with Database(database_path) as database:
+        engine = ProductionEngine(database)
+        mes = MESService(database, engine)
+        customer = mes.create_customer(
+            "Dashboard Test Customer", {"email": "dashboard@example.test"}
+        )
+        cancelled = mes.create_customer_order(
+            customer.customer_id,
+            datetime.now(timezone.utc) + timedelta(days=5),
+            [{"variant": LampVariant.BASIC, "quantity": 3}],
+        )
+        mes.confirm_customer_order(cancelled.customer_order_id)
+        mes.generate_work_orders(cancelled.customer_order_id)
+        mes.cancel_customer_order(cancelled.customer_order_id)
+
+        active = mes.create_customer_order(
+            customer.customer_id,
+            datetime.now(timezone.utc) + timedelta(days=6),
+            [{"variant": LampVariant.SMART, "quantity": 2}],
+        )
+        mes.confirm_customer_order(active.customer_order_id)
+        mes.generate_work_orders(active.customer_order_id)
+
+    observations: dict[str, Any] = {}
+    window = MESMainWindow(
+        runtime_factory(
+            database_path, tmp_path / "dashboard-reports", observations
+        )
+    )
+    window.show()
+    assert wait_until(application, lambda: window._snapshot is not None)
+    assert window._snapshot["totals"]["customer_orders"] == 2
+    assert window._snapshot["totals"]["ordered"] == 2
+    assert window._snapshot["totals"]["pending_work_orders"] == 1
+    assert window._snapshot["variant_summary"]["Basic"]["ordered"] == 0
+    assert window._snapshot["variant_summary"]["Smart"]["ordered"] == 2
+
+    window.refresh_requested.emit()
+    assert wait_until(
+        application,
+        lambda: len(window._snapshot["customer_orders"]) == 2,
+    )
+    assert len(window._snapshot["customer_orders"]) == 2
     window.close()
 
 

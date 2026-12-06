@@ -54,6 +54,8 @@ class AutoProductionCoordinator:
         self._emit_completed_customer_order_events()
 
         run = self._get_active_run()
+        if run is None and settings.auto_demo_mode and settings.auto_demo_orders:
+            run = self._resume_pending_replacement_run()
         if (
             self.engine.status is EngineStatus.STOPPED
             and run is None
@@ -73,6 +75,7 @@ class AutoProductionCoordinator:
             ).ensure_initialized()
 
         if run is not None:
+            self._create_pending_replacement_orders(str(run["run_id"]))
             self._recover_unconfirmed_run_orders(str(run["run_id"]))
             run = self._refresh_run_progress(str(run["run_id"]))
 
@@ -156,6 +159,16 @@ class AutoProductionCoordinator:
 
         return self._get_active_run() or self._get_latest_run()
 
+    def preview_current_order_discard(self) -> Optional[dict[str, object]]:
+        return self.engine.preview_current_order_discard()
+
+    def discard_current_order(
+        self, customer_order_id: str, reason: str
+    ) -> dict[str, object]:
+        result = self.engine.discard_customer_order(customer_order_id, reason)
+        self.notifications.sync_from_events()
+        return result
+
     @staticmethod
     def _normalize_profile(profile: ProductionProfile | str) -> ProductionProfile:
         if isinstance(profile, ProductionProfile):
@@ -217,6 +230,103 @@ class AutoProductionCoordinator:
             ).fetchone()
         return None if row is None else dict(row)
 
+    def _resume_pending_replacement_run(self) -> Optional[dict[str, object]]:
+        with self.database.read_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT runs.run_id FROM demo_production_runs AS runs
+                JOIN factory_events AS events
+                    ON events.event_type = 'mes.demo_order_discarded'
+                    AND json_extract(events.details_json, '$.replacement.run_id')
+                        = runs.run_id
+                    AND json_extract(events.details_json, '$.replacement_created') = 0
+                WHERE runs.status = 'STOPPED'
+                ORDER BY events.timestamp DESC, runs.rowid DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        if row is None:
+            return None
+        now = self.engine._now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE demo_production_runs
+                SET status = 'ACTIVE', completed_at = NULL, updated_at = ?
+                WHERE run_id = ? AND status = 'STOPPED'
+                """,
+                (now.isoformat(), row["run_id"]),
+            )
+        return self._get_run(str(row["run_id"]))
+
+    def _create_pending_replacement_orders(self, run_id: str) -> None:
+        with self.database.read_connection() as connection:
+            events = connection.execute(
+                """
+                SELECT event_id, details_json FROM factory_events
+                WHERE event_type = 'mes.demo_order_discarded'
+                    AND json_extract(details_json, '$.replacement.run_id') = ?
+                    AND json_extract(details_json, '$.replacement_created') = 0
+                ORDER BY timestamp, event_id
+                """,
+                (run_id,),
+            ).fetchall()
+        for event in events:
+            details = json.loads(event["details_json"])
+            replacement = details.get("replacement")
+            if not isinstance(replacement, dict):
+                raise ValueError("discard audit event has invalid replacement metadata")
+            slot = int(replacement["order_number"])
+            with self.database.read_connection() as connection:
+                existing = connection.execute(
+                    """
+                    SELECT customer_order_id, status FROM mes_customer_orders
+                    WHERE demo_run_id = ? AND demo_order_number = ?
+                    """,
+                    (run_id, slot),
+                ).fetchone()
+            if existing is None:
+                now = self.engine._now()
+                requested_delivery = datetime.fromisoformat(
+                    str(replacement["requested_delivery_at"])
+                )
+                if requested_delivery < now:
+                    requested_delivery = now + timedelta(days=1)
+                order = self.mes.create_customer_order(
+                    str(replacement["customer_id"]),
+                    requested_delivery,
+                    list(replacement["lines"]),
+                    priority=str(replacement["priority"]),
+                    notes=(
+                        "Automatic replacement for discarded customer order "
+                        f"{details['customer_order_id']}"
+                    ),
+                    is_sample=True,
+                    demo_run_id=run_id,
+                    replacement_order_number=slot,
+                )
+                customer_order_id = order.customer_order_id
+            else:
+                customer_order_id = str(existing["customer_order_id"])
+            if existing is None or existing["status"] == "DRAFT":
+                self.mes.confirm_customer_order(customer_order_id)
+            details["replacement_created"] = True
+            details["replacement_customer_order_id"] = customer_order_id
+            details["replacement_created_at"] = self.engine._now().isoformat()
+            with self.database.transaction() as connection:
+                connection.execute(
+                    """
+                    UPDATE factory_events SET details_json = ?
+                    WHERE event_id = ? AND event_type = 'mes.demo_order_discarded'
+                    """,
+                    (
+                        json.dumps(
+                            details, separators=(",", ":"), allow_nan=False
+                        ),
+                        event["event_id"],
+                    ),
+                )
+
     def _get_latest_run(self) -> Optional[dict[str, object]]:
         with self.database.read_connection() as connection:
             row = connection.execute(
@@ -246,13 +356,19 @@ class AutoProductionCoordinator:
                 SET completed_order_count = (
                         SELECT COUNT(*) FROM mes_customer_orders
                         WHERE demo_run_id = ? AND status = 'COMPLETED'
+                            AND demo_order_number IS NOT NULL
                     ),
                     packaged_quantity = (
-                        SELECT COALESCE(SUM(work.actual_completed_quantity), 0)
-                        FROM mes_work_orders AS work
+                        SELECT COUNT(DISTINCT packages.lamp_id)
+                        FROM machine_runtime_jobs AS jobs
+                        JOIN packaging_records AS packages
+                            ON packages.lamp_id = jobs.subject_id
+                        JOIN mes_engine_order_links AS links
+                            ON links.engine_order_id = jobs.order_id
                         JOIN mes_customer_orders AS orders
-                            ON orders.customer_order_id = work.customer_order_id
-                        WHERE orders.demo_run_id = ?
+                            ON orders.customer_order_id = links.customer_order_id
+                        WHERE jobs.job_type = 'PACKAGING'
+                            AND orders.demo_run_id = ?
                     ),
                     updated_at = ?
                 WHERE run_id = ? AND status = 'ACTIVE'
@@ -352,8 +468,29 @@ class AutoProductionCoordinator:
         with self.database.read_connection() as connection:
             active_work = connection.execute(
                 """
-                SELECT 1 FROM mes_work_orders
-                WHERE status IN ('QUEUED', 'IN_PROGRESS', 'ON_HOLD')
+                SELECT 1 FROM mes_work_orders AS work
+                WHERE work.status IN ('QUEUED', 'IN_PROGRESS')
+                    OR (
+                        work.status = 'ON_HOLD'
+                        AND (
+                            NOT EXISTS (
+                                SELECT 1 FROM mes_engine_order_links AS links
+                                WHERE links.work_order_id = work.work_order_id
+                            )
+                            OR EXISTS (
+                                SELECT 1
+                                FROM mes_engine_order_links AS links
+                                JOIN production_orders AS orders
+                                    ON orders.order_id = links.engine_order_id
+                                JOIN machine_runtime_jobs AS jobs
+                                    ON jobs.order_id = orders.order_id
+                                WHERE links.work_order_id = work.work_order_id
+                                    AND orders.status != 'ABORTED'
+                                    AND jobs.status NOT IN
+                                        ('COMPLETED', 'SCRAPPED', 'INTERRUPTED')
+                            )
+                        )
+                    )
                 LIMIT 1
                 """
             ).fetchone()

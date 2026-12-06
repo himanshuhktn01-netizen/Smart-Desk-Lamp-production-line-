@@ -13,10 +13,12 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QPoint, QRect
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 
 from HMI.main_window import PAGE_LABELS, MainWindow
 from HMI.pages.machine_monitor import MachineMonitorPage
+from HMI.pages.production_line import ProductionLinePage
 from HMI.workers import RuntimeServices, create_runtime_services
 from lampline.core.engine import ProductionEngine
 from lampline.core.models import LampVariant
@@ -176,6 +178,26 @@ def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any
     assert len(window._pages) == len(PAGE_LABELS) == 6
     assert window.stack.count() == 6
     assert tuple(button.text() for button in window._nav_buttons) == PAGE_LABELS
+    assert tuple(
+        button.text()
+        for button in (
+            window.start_button,
+            window.stop_button,
+            window.clear_previous_orders_button,
+            window.force_stop_button,
+            window.reset_button,
+            window.pause_button,
+            window.resume_button,
+        )
+    ) == (
+        "Start",
+        "Stop (graceful)",
+        "Clear Previous Orders",
+        "Force Stop",
+        "Reset",
+        "Pause",
+        "Resume",
+    )
 
     for index, button in enumerate(window._nav_buttons):
         button.click()
@@ -217,6 +239,79 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     assert "Cycle 40s" in monitor.cards[0].capacity_label.text()
     close_window(application, window)
     assert database_path.exists()
+
+
+def test_machine_and_production_pages_render_without_clipped_cards(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    window = MainWindow(
+        partial(create_runtime_services, tmp_path / "page-layouts.db")
+    )
+    try:
+        window.show()
+        assert wait_until(application, lambda: window._last_snapshot is not None)
+        for width, height in ((1280, 720), (1366, 768), (1600, 900)):
+            window.resize(width, height)
+            window.navigate_to(2)
+            application.processEvents()
+            monitor = window._pages[2]
+            assert isinstance(monitor, MachineMonitorPage)
+            monitor_rects = [
+                QRect(card.mapTo(monitor.cards_container, QPoint(0, 0)), card.size())
+                for card in monitor.cards
+            ]
+            assert all(monitor.cards_container.rect().contains(rect) for rect in monitor_rects)
+            assert all(
+                not rect.intersects(other)
+                for index, rect in enumerate(monitor_rects)
+                for other in monitor_rects[index + 1 :]
+            )
+            for card in monitor.cards:
+                for label in card.findChildren(QLabel):
+                    if not label.isVisible() or not label.wordWrap():
+                        continue
+                    label_rect = QRect(label.mapTo(card, QPoint(0, 0)), label.size())
+                    assert card.rect().contains(label_rect)
+                    assert label.heightForWidth(label.width()) <= label.height() + 1
+
+            window.navigate_to(1)
+            application.processEvents()
+            line_page = window._pages[1]
+            assert isinstance(line_page, ProductionLinePage)
+            component_routes = {
+                card.parentWidget() for card in line_page.component_cards.values()
+            }
+            route_rects = []
+            for route in component_routes:
+                route_rect = QRect(
+                    route.mapTo(line_page.component_container, QPoint(0, 0)),
+                    route.size(),
+                )
+                assert line_page.component_container.rect().contains(route_rect)
+                route_rects.append(route_rect)
+                card = next(
+                    card
+                    for card in line_page.component_cards.values()
+                    if card.parentWidget() is route
+                )
+                card_rect = QRect(card.mapTo(route, QPoint(0, 0)), card.size())
+                assert route.rect().contains(card_rect)
+            assert all(
+                not rect.intersects(other)
+                for index, rect in enumerate(route_rects)
+                for other in route_rects[index + 1 :]
+            )
+            for card in line_page.downstream_cards.values():
+                rect = QRect(
+                    card.mapTo(line_page.downstream_container, QPoint(0, 0)),
+                    card.size(),
+                )
+                assert line_page.downstream_container.rect().contains(rect)
+            assert not window.grab().isNull()
+            assert window.grab().size() == window.size()
+    finally:
+        close_window(application, window)
 
 
 def test_controls_run_in_worker_and_database_closes_on_worker(

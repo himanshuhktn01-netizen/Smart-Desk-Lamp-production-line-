@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +40,11 @@ class MachineCard(QFrame):
         heading = QHBoxLayout()
         self.name_label = QLabel()
         self.name_label.setStyleSheet("font-weight: 700; font-size: 15px;")
+        self.name_label.setWordWrap(True)
+        self.name_label.setMinimumWidth(0)
+        self.name_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
         self.badge = StatusBadge(str(machine.get("state", "Unknown")))
         heading.addWidget(self.name_label)
         heading.addStretch(1)
@@ -46,8 +52,18 @@ class MachineCard(QFrame):
         layout.addLayout(heading)
         self.operation = QLabel()
         self.operation.setStyleSheet("color: #9eacb9;")
+        self.operation.setWordWrap(True)
+        self.operation.setMinimumWidth(0)
+        self.operation.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
         layout.addWidget(self.operation)
         self.progress_label = QLabel()
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setMinimumWidth(0)
+        self.progress_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
         layout.addWidget(self.progress_label)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -56,6 +72,11 @@ class MachineCard(QFrame):
         layout.addWidget(self.progress_bar)
         self.capacity_label = QLabel()
         self.capacity_label.setStyleSheet("color: #9eacb9;")
+        self.capacity_label.setWordWrap(True)
+        self.capacity_label.setMinimumWidth(0)
+        self.capacity_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
         layout.addWidget(self.capacity_label)
         self.pause_button: QPushButton | None = None
         self.resume_button: QPushButton | None = None
@@ -80,6 +101,7 @@ class MachineCard(QFrame):
         self.name_label.setText(
             f"{machine.get('machine_id', '')}  {machine.get('name', '')}"
         )
+        self.name_label.setToolTip(self.name_label.text())
         self.badge.set_status(str(machine.get("state", "Unknown")))
         self.operation.setText(
             str(machine.get("operation") or "No active operation")

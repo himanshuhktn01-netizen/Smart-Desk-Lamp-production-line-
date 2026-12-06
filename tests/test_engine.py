@@ -1,6 +1,7 @@
 """Deterministic machine, pacing, controls, and production-flow tests."""
 
 from datetime import datetime, timedelta, timezone
+import json
 
 import pytest
 
@@ -22,6 +23,7 @@ from lampline.core.models import (
     LampVariant,
     MachineState,
 )
+from lampline.mes import MESService
 from lampline.production.components import ComponentManufacturer
 from lampline.production.final_testing import (
     FinalTestOutcome,
@@ -87,6 +89,119 @@ def complete_component_qc(engine):
     assert len(pending) == len(ComponentType)
     for inspection in pending:
         engine.submit_component_inspection(inspection.batch_id, InspectionOutcome.PASS)
+
+
+def create_released_mes_order(database, engine):
+    mes = MESService(database, engine)
+    configure_materials(engine, LampVariant.BASIC)
+    created_at = datetime.now(timezone.utc)
+    customer = mes.create_customer(
+        "Force Stop Customer",
+        {"email": "force-stop@example.test"},
+        created_at=created_at,
+    )
+    customer_order = mes.create_customer_order(
+        customer.customer_id,
+        created_at + timedelta(days=7),
+        [{"variant": LampVariant.BASIC, "quantity": 1}],
+        created_at=created_at,
+    )
+    mes.confirm_customer_order(customer_order.customer_order_id)
+    (work_order,) = mes.generate_work_orders(customer_order.customer_order_id)
+    mes.work_orders.set_planned_quantity(work_order.work_order_id, 1)
+    mes.add_confirmed_work_order_to_queue(
+        work_order.work_order_id, authorized=True
+    )
+    (engine_order_id,) = mes.release_work_order(
+        work_order.work_order_id, authorized=True
+    )
+    return mes, customer_order, work_order, engine_order_id
+
+
+ORPHAN_FINAL_TEST_ORDER_ID = "495d39b1-a75f-434c-bf54-96218981c2cc"
+ORPHAN_FINAL_TEST_JOB_ID = "de37a12e-4999-4595-9260-b15164c8d8ff"
+UNRELATED_INTERRUPTION_JOB_ID = "d057f2fb-534d-450f-a1d3-9560ee9edd91"
+
+
+def seed_interrupted_m06_job(database, *, with_interruption_record):
+    engine = engine_for(database)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+    station = PRODUCTION_CONFIGURATION.station("M06")
+    assert station is not None
+    elapsed_before_operation = sum(
+        operation.duration_seconds for operation in station.operations[:4]
+    )
+    with database.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO production_orders
+                (order_id, variant, status, requested_at, updated_at,
+                 shipping_information_json)
+            VALUES (?, 'Smart', 'TESTING', ?, ?, '{}')
+            """,
+            (ORPHAN_FINAL_TEST_ORDER_ID, now, now),
+        )
+        connection.execute(
+            """
+            INSERT INTO machine_runtime_jobs
+                (job_id, order_id, machine_id, job_type, component_type,
+                 subject_id, status, operation_index, operation_elapsed_seconds,
+                 total_elapsed_seconds, created_at, updated_at)
+            VALUES (?, ?, 'M06', 'FINAL_TEST', NULL, ?, 'INTERRUPTED', 4, 0,
+                    ?, ?, ?)
+            """,
+            (
+                ORPHAN_FINAL_TEST_JOB_ID,
+                ORPHAN_FINAL_TEST_ORDER_ID,
+                ORPHAN_FINAL_TEST_JOB_ID,
+                elapsed_before_operation,
+                now,
+                now,
+            ),
+        )
+        connection.execute(
+            "UPDATE machines SET state = ? WHERE machine_id = 'M06'",
+            (MachineState.BLOCKED_WAITING.value,),
+        )
+        connection.execute(
+            """
+            INSERT INTO factory_events (event_id, timestamp, event_type, details_json)
+            VALUES (?, ?, 'machine.work_interrupted', ?)
+            """,
+            (
+                "unrelated-interruption-event",
+                now,
+                json.dumps(
+                    {
+                        "job_id": UNRELATED_INTERRUPTION_JOB_ID,
+                        "order_id": ORPHAN_FINAL_TEST_ORDER_ID,
+                        "machine_id": "M06",
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
+        )
+        if with_interruption_record:
+            connection.execute(
+                """
+                INSERT INTO machine_interruption_records
+                    (interruption_id, job_id, order_id, machine_id, subject_id,
+                     operation_index, operation_name, operation_elapsed_seconds,
+                     total_elapsed_seconds, interrupted_at, reason, resolved_at,
+                     disposition, inspection_notes, fault_id)
+                VALUES ('matching-interruption', ?, ?, 'M06', ?, 4, ?, 0, ?, ?,
+                        'operator force stop', NULL, NULL, '', NULL)
+                """,
+                (
+                    ORPHAN_FINAL_TEST_JOB_ID,
+                    ORPHAN_FINAL_TEST_ORDER_ID,
+                    ORPHAN_FINAL_TEST_JOB_ID,
+                    station.operations[4].name,
+                    elapsed_before_operation,
+                    now,
+                ),
+            )
+    return engine
 
 
 @pytest.mark.parametrize("station", PRODUCTION_CONFIGURATION.stations)
@@ -295,8 +410,7 @@ def test_failed_final_test_never_queues_packaging(database, outcome):
     engine.start()
     engine.advance(40)
     complete_component_qc(engine)
-    engine.advance(69)
-    engine.advance(45)
+    engine.advance(114)
 
     results = passing_final_results()
     failed_operation = PRODUCTION_CONFIGURATION.station("M06").operations[0].name
@@ -416,8 +530,15 @@ def test_graceful_stop_finishes_current_operation_and_force_stop_records_work(da
     interruptions = engine.force_stop("safety interlock")
     assert len(interruptions) == 4
     assert all(item.reason == "safety interlock" for item in interruptions)
+    assert all(item.disposition == "ABORTED" for item in interruptions)
     assert engine.status is EngineStatus.STOPPED
-    assert len(engine.interruptions(unresolved_only=True)) == 4
+    assert engine.machine_jobs("M01") == ()
+    assert all(
+        engine.machine_jobs(machine_id) == ()
+        for machine_id in ("M01", "M02", "M03", "M04", "M05", "M06", "M07")
+    )
+    assert engine.get_order(order_id).status is ProductionOrderStatus.ABORTED
+    assert len(engine.interruptions(unresolved_only=True)) == 0
     database.insert_fault(
         Fault(
             severity=FaultSeverity.WARNING,
@@ -436,9 +557,37 @@ def test_graceful_stop_finishes_current_operation_and_force_stop_records_work(da
         engine.machine_state(machine_id) is MachineState.IDLE
         for machine_id in ("M01", "M02", "M03", "M04", "M05", "M06", "M07")
     )
-    assert len(engine.interruptions(unresolved_only=True)) == 4
+    assert len(engine.interruptions(unresolved_only=True)) == 0
     assert [fault.code for fault in database.list_faults()] == ["TEST-FAULT"]
     assert engine.get_order(order_id) is not None
+
+
+def test_force_stop_aborts_linked_jobs_without_deleting_mes_orders(database):
+    engine = engine_for(database)
+    engine.set_simulation_speed(1)
+    mes, customer_order, work_order, engine_order_id = create_released_mes_order(
+        database, engine
+    )
+    engine.start()
+    engine.advance(1)
+
+    engine.force_stop("linked force-stop regression")
+
+    assert engine.get_order(engine_order_id).status is ProductionOrderStatus.ABORTED
+    assert mes.get_customer_order(customer_order.customer_order_id) is not None
+    assert mes.work_orders.get_work_order(work_order.work_order_id).status.value == "On Hold"
+    tracking = mes.tracking.get_tracking(work_order.work_order_id)
+    assert tracking.current_stage == "Aborted / unfinished"
+    assert engine.machine_jobs("M01") == ()
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM mes_customer_orders WHERE customer_order_id = ?",
+            (customer_order.customer_order_id,),
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM mes_work_orders WHERE work_order_id = ?",
+            (work_order.work_order_id,),
+        ).fetchone()[0] == 1
 
 
 def test_unexpected_database_close_recovers_running_jobs_as_interrupted(tmp_path):
@@ -457,6 +606,7 @@ def test_unexpected_database_close_recovers_running_jobs_as_interrupted(tmp_path
         for machine_id in ("M01", "M02", "M03", "M04")
         for job in engine.machine_jobs(machine_id)
     ) == 4
+    engine.advance(5)
 
     database.close()
 
@@ -464,13 +614,344 @@ def test_unexpected_database_close_recovers_running_jobs_as_interrupted(tmp_path
         recovered = engine_for(reopened)
         assert recovered.status is EngineStatus.STOPPED
         assert recovered.get_order(order_id) is not None
-        interruptions = recovered.interruptions(unresolved_only=True)
+        interruptions = recovered.interruptions()
         assert len(interruptions) == 4
         assert all(
-            job.status is RuntimeJobStatus.INTERRUPTED
+            len(recovered.machine_jobs(machine_id)) == 1
+            and recovered.machine_jobs(machine_id)[0].status
+            is RuntimeJobStatus.QUEUED
+            and recovered.machine_jobs(machine_id)[0].total_elapsed_seconds == 5
             for machine_id in ("M01", "M02", "M03", "M04")
-            for job in recovered.machine_jobs(machine_id)
         )
+        assert recovered.get_order(order_id).status is ProductionOrderStatus.COMPONENTS_IN_PROGRESS
+        assert all(
+            item.disposition == "RESUMED" and item.resolved_at is not None
+            for item in interruptions
+        )
+        recovered.start()
+        recovered.advance(1)
+        assert all(
+            recovered.machine_jobs(machine_id)[0].total_elapsed_seconds == 6
+            for machine_id in ("M01", "M02", "M03", "M04")
+        )
+
+
+@pytest.mark.parametrize("active_machine", ("M05", "M06"))
+def test_force_stop_aborts_downstream_jobs_without_packaging(
+    database, active_machine
+):
+    engine = engine_for(database)
+    engine.set_simulation_speed(1)
+    configure_materials(engine)
+    (order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"source": f"force-stop-{active_machine}"},
+    )
+    engine.start()
+    engine.advance(40)
+    complete_component_qc(engine)
+    if active_machine == "M06":
+        engine.advance(69)
+    assert any(
+        item.status is RuntimeJobStatus.RUNNING
+        for item in engine.machine_jobs(active_machine)
+    )
+
+    interruptions = engine.force_stop(f"force stop during {active_machine}")
+
+    assert any(item.machine_id == active_machine for item in interruptions)
+    assert engine.machine_jobs(active_machine) == ()
+    assert engine.get_order(order_id).status is ProductionOrderStatus.ABORTED
+    assert engine.actual_output_count() == 0
+    engine.start()
+    assert engine.status is EngineStatus.RUNNING
+    assert engine.machine_jobs(active_machine) == ()
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM packaging_records"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM factory_events "
+            "WHERE event_type = 'production.order_aborted'"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM machine_runtime_jobs "
+            "WHERE order_id = ? AND status IN ('QUEUED', 'RUNNING', 'PAUSED')",
+            (order_id,),
+        ).fetchone()[0] == 0
+
+
+def test_startup_reconciles_legacy_force_stop_without_resuming_order(database):
+    engine = engine_for(database)
+    engine.set_simulation_speed(1)
+    (order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"source": "legacy-force-stop-recovery"},
+    )
+    engine.start()
+    engine.advance(1)
+    engine.force_stop("legacy operator force stop")
+
+    with database.transaction() as connection:
+        connection.execute(
+            """
+            UPDATE machine_interruption_records
+            SET disposition = NULL, resolved_at = NULL
+            WHERE order_id = ?
+            """,
+            (order_id,),
+        )
+        connection.execute(
+            """
+            UPDATE production_orders SET status = ?
+            WHERE order_id = ?
+            """,
+            (ProductionOrderStatus.COMPONENTS_IN_PROGRESS.value, order_id),
+        )
+
+    recovered = engine_for(database)
+
+    assert recovered.status is EngineStatus.STOPPED
+    assert recovered.get_order(order_id).status is ProductionOrderStatus.ABORTED
+    assert all(
+        recovered.machine_jobs(machine_id) == ()
+        for machine_id in ("M01", "M02", "M03", "M04", "M05", "M06", "M07")
+    )
+    assert recovered.interruptions(unresolved_only=True) == ()
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM machine_interruption_records "
+            "WHERE order_id = ? AND disposition = 'ABORTED' "
+            "AND resolved_at IS NOT NULL",
+            (order_id,),
+        ).fetchone()[0] == 4
+        assert connection.execute(
+            "SELECT COUNT(*) FROM production_orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM packaging_records"
+        ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("with_interruption_record", [True, False])
+def test_stale_interrupted_m06_final_test_is_aborted_before_scheduler_load(
+    database, with_interruption_record
+):
+    seed_interrupted_m06_job(
+        database, with_interruption_record=with_interruption_record
+    )
+
+    recovered = engine_for(database)
+
+    assert recovered.status is EngineStatus.STOPPED
+    assert recovered.get_order(ORPHAN_FINAL_TEST_ORDER_ID).status is ProductionOrderStatus.ABORTED
+    assert recovered.machine_jobs("M06") == ()
+    assert recovered.machine_state("M06") is MachineState.STOPPED
+    interruptions = [
+        item
+        for item in recovered.interruptions()
+        if item.job_id == ORPHAN_FINAL_TEST_JOB_ID
+    ]
+    assert len(interruptions) == 1
+    assert interruptions[0].disposition == "ABORTED"
+    assert interruptions[0].resolved_at is not None
+    assert interruptions[0].operation_index == 4
+    assert interruptions[0].operation_name == (
+        PRODUCTION_CONFIGURATION.station("M06").operations[4].name
+    )
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT status FROM machine_runtime_jobs WHERE job_id = ?",
+            (ORPHAN_FINAL_TEST_JOB_ID,),
+        ).fetchone()["status"] == RuntimeJobStatus.INTERRUPTED.value
+        assert connection.execute(
+            "SELECT COUNT(*) FROM packaging_records"
+        ).fetchone()[0] == 0
+
+    counts_before = (
+        len(recovered.interruptions()),
+        len(database.list_events()),
+    )
+    recovered._reconcile_stale_force_stops()
+    assert (
+        len(recovered.interruptions()),
+        len(database.list_events()),
+    ) == counts_before
+
+
+def test_orphan_m06_recovery_holds_linked_mes_order_and_cannot_package(database):
+    engine = engine_for(database)
+    mes, customer_order, work_order, engine_order_id = create_released_mes_order(
+        database, engine
+    )
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+    station = PRODUCTION_CONFIGURATION.station("M06")
+    assert station is not None
+    elapsed_before_operation = sum(
+        operation.duration_seconds for operation in station.operations[:4]
+    )
+    with database.transaction() as connection:
+        connection.execute(
+            "DELETE FROM machine_runtime_jobs WHERE order_id = ?",
+            (engine_order_id,),
+        )
+        connection.execute(
+            "UPDATE production_orders SET status = 'TESTING' WHERE order_id = ?",
+            (engine_order_id,),
+        )
+        connection.execute(
+            """
+            INSERT INTO machine_runtime_jobs
+                (job_id, order_id, machine_id, job_type, component_type,
+                 subject_id, status, operation_index, operation_elapsed_seconds,
+                 total_elapsed_seconds, created_at, updated_at)
+            VALUES (?, ?, 'M06', 'FINAL_TEST', NULL, ?, 'INTERRUPTED', 4, 0,
+                    ?, ?, ?)
+            """,
+            (
+                ORPHAN_FINAL_TEST_JOB_ID,
+                engine_order_id,
+                ORPHAN_FINAL_TEST_JOB_ID,
+                elapsed_before_operation,
+                now,
+                now,
+            ),
+        )
+        connection.execute(
+            "UPDATE machines SET state = ? WHERE machine_id = 'M06'",
+            (MachineState.BLOCKED_WAITING.value,),
+        )
+
+    recovered = engine_for(database)
+    assert recovered.get_order(engine_order_id).status is ProductionOrderStatus.ABORTED
+    assert recovered.machine_state("M06") is MachineState.STOPPED
+    assert mes.get_customer_order(customer_order.customer_order_id) is not None
+    assert (
+        mes.work_orders.get_work_order(work_order.work_order_id).status.value
+        == "On Hold"
+    )
+    assert mes.tracking.get_tracking(work_order.work_order_id).current_stage == (
+        "Aborted / unfinished"
+    )
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT status FROM mes_production_queue WHERE work_order_id = ?",
+            (work_order.work_order_id,),
+        ).fetchone()["status"] == "ON_HOLD"
+        assert connection.execute(
+            "SELECT COUNT(*) FROM mes_work_order_status_history "
+            "WHERE work_order_id = ? AND to_status = 'ON_HOLD' "
+            "AND stage = 'Aborted / unfinished'",
+            (work_order.work_order_id,),
+        ).fetchone()[0] >= 1
+
+    recovered.start()
+    recovered.advance(10_000)
+    assert recovered.get_order(engine_order_id).status is ProductionOrderStatus.ABORTED
+    assert recovered.machine_jobs("M06") == ()
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM packaging_records",
+        ).fetchone()[0] == 0
+
+
+def test_clear_previous_orders_requires_safe_stop_and_preserves_history(database):
+    engine = engine_for(database)
+    engine.set_simulation_speed(1)
+    configure_materials(engine)
+    (order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"source": "clear-previous-orders"},
+    )
+    with pytest.raises(ValueError, match="confirmation"):
+        engine.clear_previous_orders("CLEAR")
+
+    engine.start()
+    with pytest.raises(RuntimeError, match="STOPPED"):
+        engine.clear_previous_orders("CLEAR ALL ORDERS")
+    assert engine.get_order(order_id) is not None
+    engine.force_stop("test cleanup")
+
+
+def test_clear_previous_orders_removes_only_completed_standalone_orders(database):
+    engine = engine_for(database)
+    engine.set_simulation_speed(1)
+    configure_materials(engine)
+    engine.final_testing.configure_criteria(
+        LampVariant.BASIC,
+        {
+            operation.name: {"profile": f"clear-history {operation.name}"}
+            for operation in PRODUCTION_CONFIGURATION.station("M06").operations
+        },
+    )
+    (order_id,) = engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"source": "clear-completed-order"},
+    )
+    engine.start()
+    engine.advance(40)
+    complete_component_qc(engine)
+    engine.advance(69)
+    engine.advance(45)
+    engine.submit_final_test_results(
+        order_id, passing_final_results(), FinalTestOutcome.PASS
+    )
+    engine.advance(35)
+    assert engine.get_order(order_id).status is ProductionOrderStatus.PACKAGED
+    engine.stop()
+    assert engine.status is EngineStatus.STOPPED
+
+    with database.read_connection() as connection:
+        history_before = {
+            table: int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for table in (
+                "component_quality_inspections",
+                "final_test_records",
+                "packaging_records",
+                "material_transactions",
+            )
+        }
+    count, blockers = engine.order_clear_status()
+    assert (count, blockers) == (1, ())
+
+    assert engine.clear_previous_orders("CLEAR ALL ORDERS") == 1
+
+    assert engine.get_order(order_id) is None
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM production_orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM machine_runtime_jobs WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()[0] == 0
+        assert history_before == {
+            table: int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for table in history_before
+        }
+        assert connection.execute(
+            "SELECT COUNT(*) FROM factory_events "
+            "WHERE event_type = 'production.orders_cleared'"
+        ).fetchone()[0] == 1
+
+
+def test_clear_previous_orders_protects_mes_linked_customer_and_work_orders(database):
+    engine = engine_for(database)
+    mes, customer_order, work_order, engine_order_id = create_released_mes_order(
+        database, engine
+    )
+
+    count, blockers = engine.order_clear_status()
+
+    assert count == 0
+    assert any("MES-linked orders" in blocker for blocker in blockers)
+    with pytest.raises(RuntimeError, match="MES-linked orders"):
+        engine.clear_previous_orders("CLEAR ALL ORDERS")
+    assert engine.get_order(engine_order_id) is not None
+    assert mes.get_customer_order(customer_order.customer_order_id) is not None
+    assert mes.work_orders.get_work_order(work_order.work_order_id) is not None
 
 
 def test_individual_pause_finishes_operation_and_runtime_persists_on_reopen(tmp_path):

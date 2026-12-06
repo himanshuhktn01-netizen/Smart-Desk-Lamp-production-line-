@@ -23,6 +23,29 @@ def build_demo_run_snapshot(database: Database) -> dict[str, object] | None:
                        JOIN mes_customer_order_lines AS lines
                            ON lines.customer_order_id = orders.customer_order_id
                        WHERE orders.demo_run_id = run.run_id
+                           AND orders.demo_order_number IS NOT NULL
+                   ), 0)
+                   + COALESCE((
+                       SELECT COUNT(DISTINCT packages.lamp_id)
+                       FROM machine_runtime_jobs AS jobs
+                       JOIN packaging_records AS packages
+                           ON packages.lamp_id = jobs.subject_id
+                       JOIN mes_engine_order_links AS links
+                           ON links.engine_order_id = jobs.order_id
+                       JOIN mes_customer_orders AS orders
+                           ON orders.customer_order_id = links.customer_order_id
+                       WHERE jobs.job_type = 'PACKAGING'
+                           AND orders.demo_run_id = run.run_id
+                           AND orders.demo_order_number IS NULL
+                   ), 0)
+                   + COALESCE((
+                       SELECT SUM(CAST(json_extract(line.value, '$.quantity') AS INTEGER))
+                       FROM factory_events AS events,
+                            json_each(events.details_json, '$.replacement.lines') AS line
+                       WHERE events.event_type = 'mes.demo_order_discarded'
+                           AND json_extract(events.details_json, '$.replacement.run_id')
+                               = run.run_id
+                           AND json_extract(events.details_json, '$.replacement_created') = 0
                    ), 0) AS planned_lamp_quantity
             FROM demo_production_runs AS run
             ORDER BY run.rowid DESC LIMIT 1
@@ -78,23 +101,64 @@ def build_engine_snapshot(database: Database, engine: Any) -> dict[str, object]:
             dict(row)
             for row in connection.execute(
                 """
-                SELECT component_batch_id AS batch_id, machine_id, inspected_at,
-                       result, defect_description, defect_reason, repairable
+                SELECT inspection_id, component_batch_id AS batch_id, machine_id,
+                       inspected_at, result, defect_description, defect_reason,
+                       repairable
                 FROM component_quality_inspections
                 ORDER BY inspection_sequence DESC LIMIT 50
                 """
             )
         ]
+        measurement_events = connection.execute(
+            """
+            SELECT details_json FROM factory_events
+            WHERE event_type = 'quality.component_inspected'
+            ORDER BY timestamp DESC LIMIT 100
+            """
+        ).fetchall()
+        measurements_by_inspection: dict[str, dict[str, object]] = {}
+        for event in measurement_events:
+            details = json.loads(event["details_json"])
+            inspection_id = details.get("inspection_id")
+            if isinstance(inspection_id, str):
+                measurements_by_inspection[inspection_id] = details
+        for inspection in component_inspections:
+            details = measurements_by_inspection.get(inspection["inspection_id"], {})
+            if details.get("measured_values") is not None:
+                inspection["measured_values"] = details["measured_values"]
+                inspection["inspection_criteria"] = details.get(
+                    "inspection_criteria", {}
+                )
         final_test_records = [
             dict(row)
             for row in connection.execute(
                 """
-                SELECT lamp_id, variant, outcome, tested_at, defect_reason
+                SELECT test_id, lamp_id, variant, outcome, tested_at, defect_reason
                 FROM final_test_records
                 ORDER BY test_sequence DESC LIMIT 50
                 """
             )
         ]
+        for record in final_test_records:
+            operations = connection.execute(
+                """
+                SELECT operation_name, passed, measured_values_json, defect_reason
+                FROM final_test_operation_records
+                WHERE test_id = ? ORDER BY operation_index
+                """,
+                (record["test_id"],),
+            ).fetchall()
+            record["operations"] = [
+                {
+                    "operation_name": operation["operation_name"],
+                    "passed": bool(operation["passed"]),
+                    "measured_values": json.loads(
+                        operation["measured_values_json"]
+                    ),
+                    "defect_reason": operation["defect_reason"],
+                }
+                for operation in operations
+            ]
         rework_records = [
             dict(row)
             for row in connection.execute(
@@ -162,6 +226,16 @@ def build_engine_snapshot(database: Database, engine: Any) -> dict[str, object]:
                 """
             )
         ]
+        latest_diagnostic = connection.execute(
+            """
+            SELECT event_type, details_json FROM factory_events
+            WHERE event_type IN (
+                'system.coordinator_failed', 'system.coordinator_recovered',
+                'system.engine_execution_failed', 'system.engine_recovered'
+            )
+            ORDER BY rowid DESC LIMIT 1
+            """
+        ).fetchone()
 
     order_rows = [
         {
@@ -244,48 +318,73 @@ def build_engine_snapshot(database: Database, engine: Any) -> dict[str, object]:
         ),
         None,
     )
-    current_order = None
+    active_order = None
     if isinstance(active_job, dict):
-        order_id = str(active_job["order_id"])
-        engine_order = next(
-            (item for item in order_rows if item["order_id"] == order_id),
+        active_order = next(
+            (
+                item
+                for item in order_rows
+                if item["order_id"] == str(active_job["order_id"])
+            ),
             None,
         )
-        if engine_order is not None:
-            shipping = engine_order["shipping"]
-            work_order_id = str(shipping.get("work_order_id", ""))
-            with database.read_connection() as connection:
-                work_order = (
-                    connection.execute(
-                        """
-                        SELECT planned_quantity, actual_completed_quantity, variant
-                        FROM mes_work_orders WHERE work_order_id = ?
-                        """,
-                        (work_order_id,),
-                    ).fetchone()
-                    if work_order_id
-                    else None
-                )
-            current_order = {
-                "engine_order_id": order_id,
-                "customer_order_id": str(shipping.get("customer_order_id", "")),
-                "work_order_id": work_order_id,
-                "variant": (
-                    str(work_order["variant"])
-                    if work_order is not None
-                    else str(engine_order["variant"])
-                ),
-                "planned_quantity": (
-                    int(work_order["planned_quantity"])
-                    if work_order is not None
-                    else 1
-                ),
-                "actual_completed_quantity": (
-                    int(work_order["actual_completed_quantity"])
-                    if work_order is not None
-                    else 0
-                ),
-            }
+    if active_order is None:
+        active_order = next(
+            (
+                item
+                for item in order_rows
+                if item["status"] not in {"PACKAGED", "SCRAPPED", "ABORTED"}
+            ),
+            None,
+        )
+    current_order = None
+    if active_order is not None:
+        order_id = str(active_order["order_id"])
+        shipping = active_order["shipping"]
+        work_order_id = str(shipping.get("work_order_id", ""))
+        with database.read_connection() as connection:
+            work_order = (
+                connection.execute(
+                    """
+                    SELECT planned_quantity, actual_completed_quantity, variant
+                    FROM mes_work_orders WHERE work_order_id = ?
+                    """,
+                    (work_order_id,),
+                ).fetchone()
+                if work_order_id
+                else None
+            )
+        current_order = {
+            "engine_order_id": order_id,
+            "engine_order_status": str(active_order["status"]),
+            "customer_order_id": str(shipping.get("customer_order_id", "")),
+            "work_order_id": work_order_id,
+            "variant": (
+                str(work_order["variant"])
+                if work_order is not None
+                else str(active_order["variant"])
+            ),
+            "planned_quantity": (
+                int(work_order["planned_quantity"])
+                if work_order is not None
+                else 1
+            ),
+            "actual_completed_quantity": (
+                int(work_order["actual_completed_quantity"])
+                if work_order is not None
+                else 0
+            ),
+        }
+    engine_diagnostic = None
+    if latest_diagnostic is not None and latest_diagnostic["event_type"].endswith(
+        "_failed"
+    ):
+        diagnostic_details = json.loads(latest_diagnostic["details_json"])
+        engine_diagnostic = {
+            "source": str(latest_diagnostic["event_type"]),
+            "message": str(diagnostic_details.get("message", "Unknown Host failure")),
+            "retry_in_seconds": diagnostic_details.get("retry_in_seconds"),
+        }
     bins = [
         {
             "component": item.component_type.value,
@@ -339,6 +438,7 @@ def build_engine_snapshot(database: Database, engine: Any) -> dict[str, object]:
         )
     return {
         "engine_status": engine.status.value,
+        "engine_diagnostic": engine_diagnostic,
         "auto_demo_mode": settings.auto_demo_mode,
         "demo_run": demo_run,
         "current_order": current_order,

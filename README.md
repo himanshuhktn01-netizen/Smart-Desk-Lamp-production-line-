@@ -20,11 +20,9 @@ The three variants are **Basic Lamp**, **Smart Lamp**, and **Premium Lamp**. The
 
 ## Install and verify
 
-Use Python 3.12 (the validated environment for this branch is Python 3.12.4). The project pins `pysqlite3==0.6.2`, using its bundled SQLite driver consistently for the shared WAL database. Startup rejects SQLite runtimes older than 3.51.3.
+Use the global Python 3.12.4 installation. The project pins `pysqlite3==0.6.2`, using its bundled SQLite driver consistently for the shared WAL database. Startup rejects SQLite runtimes older than 3.51.3.
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
 py -3.12 -m pip install -r requirements.txt
 py -3.12 --version
 py -3.12 -c "import sys; sys.path.insert(0, 'src'); from lampline.storage.sqlite_driver import SQLITE_RUNTIME_VERSION; print('SQLite', SQLITE_RUNTIME_VERSION)"
@@ -51,7 +49,7 @@ Automatic Demo Mode is enabled by default:
 - Each run creates at most **10 demo customer orders**, one at a time as eligible work completes. Each order contains **2 or 3 lamps total**. Multi-variant runs cycle through Basic, Smart, and Premium orders; Basic-only runs contain only Basic Lamps.
 - Eligible confirmed genuine customer orders are released ahead of generated demo demand. Confirmed orders are translated into MES work orders and released through the existing engine integration. Repeated Start requests reuse the persisted active run and do not duplicate orders.
 - Demo inventory initialization adds clearly labelled simulation stock only where appropriate and configures defaults only when BOMs or test criteria are not already configured. Low-stock replenishment records supplier receipt transactions and factory events.
-- Automatic demo QC records passing component inspections and automatic M06 testing records passing results for normal simulation flow. Failed, rework, and scrap histories remain explicit; automatic mode does not turn an already-inspected or rework-required batch into an approval.
+- Automatic demo QC generates deterministic component measurements and evaluates them against configured inspection criteria. Failed batches follow the configured rework/reinspection or scrap-and-replacement path; the replacement limit prevents endless retries. Automatic M06 testing records deterministic measurements and evaluates the configured variant criteria. Failed lamps are reworked and retested once or scrapped; M07 packages only passing lamps.
 - Run order counts, profile, packaged quantity, and completion state are persisted. Actual completed quantity comes from successful packaging records. When all 10 orders are fully completed, the Engine Host requests a graceful stop; a later Start creates a new run. Both HMIs display the persisted profile, run progress, and current order when available.
 
 The default simulation speed is 12x, M05 release interval is 360 simulated seconds (10 lamps/hour pacing target), machine capacity is 1, and approved BIN capacity is 10. The legacy `sample_order_quantity` setting is retained for database compatibility but does not control bounded automatic run orders. These are simulation settings, not physical equipment guarantees.
@@ -60,7 +58,7 @@ Turn Auto Demo Mode off for manual QC and final-test decisions. Operators can cr
 
 The MES Customer Orders page also permits deletion of only unlinked sample/demo orders in Draft or Cancelled status. Bulk cleanup is limited to unlinked Cancelled demo orders. Genuine customer orders and any orders with work or production history are protected.
 
-Both HMIs provide **Factory Reset – Clear All Production Data** through the Engine Host. Reset is available only while the authoritative engine is stopped and no operations are active; the operator must type `CLEAR ALL DATA` exactly. It transactionally clears production/MES records, stock and transactions, quality/fault/notification history, release-request history, run counters, and generated project reports while preserving schema and migrations, machine/BIN configuration, BOMs, test criteria, simulation/application settings, and replenishment rules. Raw-material stock is set to zero and demo inventory is marked for initialization. Reset itself creates no order and starts no production; the next Start creates a new run and first order using that HMI's profile.
+The ordinary **Reset** control resets operational state only; it preserves production, quality, fault, inventory, and MES history. **Force Stop** immediately aborts active machine jobs and marks affected unfinished orders aborted; **Stop (graceful)** finishes active operations first. **Clear Previous Orders** is a separate, safety-checked operator action for eligible standalone engine orders. MES-linked customer/work-order records and protected quality, fault, scrap, rework, genealogy, and unrelated production history are retained.
 
 ## MES features
 
@@ -68,7 +66,7 @@ The separate MES application provides customer order management, work-order and 
 
 ## Database and architecture
 
-SQLite schema version is **14**. Migration 14 adds persistent demo-run records and nullable run/order sequence links for generated demo orders; existing customer orders and production history are preserved. Factory Reset changes no schema version or schema objects. Database initialization applies controlled, transactional migrations. The schema contains production, inventory/BOM, testing, packaging, fault, MES, runtime, IPC/release-request, settings, run history, factory-event, and notification data.
+SQLite schema version is **14**. Migration 14 adds persistent demo-run records and nullable run/order sequence links for generated demo orders; existing customer orders and production history are preserved. Database initialization applies controlled, transactional migrations. The schema contains production, inventory/BOM, testing, packaging, fault, MES, runtime, IPC/release-request, settings, run history, factory-event, and notification data.
 
 - `src/lampline/core/engine_host.py` owns the authoritative engine process and its per-database lock.
 - `src/lampline/core/engine_ipc.py` carries engine status, control, and MES production-release requests.
@@ -87,4 +85,4 @@ git diff --check
 
 ## Scope and limitations
 
-This is a deterministic software simulation, not a connection to physical machines, a validated manufacturing recipe, or a substitute for production safety qualification. Demo material amounts, BOMs, test criteria, pacing, and automatic pass results are for simulation only and require engineering review before real-world use. An unclean Engine Host restart records active operations as interrupted; run/order progress remains persisted, but those operations still require the existing operator recovery process. Engine Host availability is required for production execution; MES reports its unavailable state and retains pending release requests when it cannot connect. E10 and CMMS are not implemented.
+This is a deterministic software simulation, not a connection to physical machines, a validated manufacturing recipe, or a substitute for production safety qualification. Demo material amounts, BOMs, test criteria, pacing, and simulated measurements are for simulation only and require engineering review before real-world use. An unclean Engine Host restart records active operations as interrupted and requires the existing operator recovery process; stale legacy Force Stop interruptions are instead reconciled as aborted and are never resumed. Engine Host availability is required for production execution; MES reports its unavailable state and retains pending release requests when it cannot connect. E10 and CMMS are not implemented.

@@ -6,7 +6,8 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from PySide6.QtCore import QDateTime, QTimeZone, Qt, Signal, Slot
+from PySide6.QtCore import QDateTime, QTimeZone, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
     QDateTimeEdit,
@@ -69,7 +70,7 @@ class DashboardPage(DataPage):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
             "MES Dashboard",
-            "Persisted customer demand, work-order progress, quality counts, and line state.",
+            "Active demand excludes cancelled or aborted work; packaged and quality figures use persisted history.",
             parent,
         )
         self.metric_labels: dict[str, QLabel] = {}
@@ -176,6 +177,9 @@ class CustomerOrdersPage(DataPage):
         bar = QHBoxLayout()
         self.create_button = _action_button("New customer order", "open_order_form", self)
         self.details_button = _action_button("View details", "order_details", self)
+        self.copy_id_button = QPushButton("Copy ID", self)
+        self.copy_confirmation = QLabel("", self)
+        self.copy_confirmation.setObjectName("node_detail")
         self.edit_button = _action_button("Edit draft details", "edit_order_form", self)
         self.confirm_button = _action_button("Confirm order", "confirm_customer_order", self)
         self.queue_button = _action_button("Generate work orders & queue", "queue_confirmed_order", self)
@@ -190,6 +194,7 @@ class CustomerOrdersPage(DataPage):
         for button in (
             self.create_button,
             self.details_button,
+            self.copy_id_button,
             self.edit_button,
             self.confirm_button,
             self.queue_button,
@@ -199,6 +204,7 @@ class CustomerOrdersPage(DataPage):
             self.clear_cancelled_demos_button,
         ):
             bar.addWidget(button)
+        bar.addWidget(self.copy_confirmation)
         bar.addStretch(1)
         self.content_layout.addLayout(bar)
         self.table = self.set_table(
@@ -226,7 +232,16 @@ class CustomerOrdersPage(DataPage):
             self.clear_cancelled_demos_button,
         ):
             button.clicked.connect(self._activate_from_sender)
+        self.copy_id_button.clicked.connect(self._copy_selected_id)
         self._selection_changed()
+
+    def _copy_selected_id(self) -> None:
+        order_id = _table_row_id(self.table)
+        if order_id is None:
+            return
+        QGuiApplication.clipboard().setText(order_id)
+        self.copy_confirmation.setText("ID copied")
+        QTimer.singleShot(1500, lambda: self.copy_confirmation.clear())
 
     def update_snapshot(self, snapshot: dict[str, Any]) -> None:
         previous = _table_row_id(self.table)
@@ -288,6 +303,7 @@ class CustomerOrdersPage(DataPage):
         draft = row_status == "Draft"
         confirmed = row_status == "Confirmed"
         self.details_button.setEnabled(self._selected)
+        self.copy_id_button.setEnabled(self._selected)
         self.edit_button.setEnabled(draft)
         self.confirm_button.setEnabled(draft)
         self.queue_button.setEnabled(confirmed)
@@ -763,6 +779,10 @@ class ReportsPage(DataPage):
         )
         self.reference = QLineEdit(self)
         self.reference.setPlaceholderText("Exact ID; required for customer order report")
+        self.save_location = QLineEdit("reports", self)
+        self.save_location.setPlaceholderText(
+            r"Folder path, e.g. C:\Users\Username\Documents\Reports"
+        )
         self.report_date = QDateTimeEdit(self)
         self.report_date.setCalendarPopup(True)
         self.report_date.setDisplayFormat("yyyy-MM-dd")
@@ -772,6 +792,7 @@ class ReportsPage(DataPage):
         form.addRow("Export format", self.file_format)
         form.addRow("Reference type", self.filter_mode)
         form.addRow("Reference", self.reference)
+        form.addRow("Save Location", self.save_location)
         form.addRow("Day / week of", self.report_date)
         self.content_layout.addLayout(form)
         self.export_button = QPushButton("Export report", self)
@@ -816,6 +837,10 @@ class ReportsPage(DataPage):
         report_type = self.report_type.currentText()
         mode = self.filter_mode.currentText()
         reference = self.reference.text().strip()
+        save_location = self.save_location.text().strip()
+        if not save_location:
+            self.feedback.setText("Enter a folder path in Save Location.")
+            return
         filters: dict[str, object] = {}
         if report_type == ReportType.CUSTOMER_ORDER.value:
             if not reference:
@@ -850,6 +875,7 @@ class ReportsPage(DataPage):
                 "report_type": report_type,
                 "file_format": self.file_format.currentText().lower(),
                 "filters": filters,
+                "output_directory": save_location,
             },
         )
 

@@ -6,7 +6,8 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from numbers import Real
+from typing import Mapping, Optional
 from uuid import uuid4
 
 from lampline.core.models import ComponentType
@@ -50,15 +51,123 @@ def _timestamp(value: Optional[datetime]) -> datetime:
 
 
 class QualityControl:
-    """Record inspection decisions without generating or guessing outcomes."""
+    """Record inspection decisions and evaluate deterministic demo measurements."""
 
     def __init__(
         self,
         database: Database,
         configuration: ProductionConfiguration = PRODUCTION_CONFIGURATION,
+        *,
+        inspection_criteria: Optional[
+            Mapping[ComponentType, Mapping[str, object]]
+        ] = None,
     ) -> None:
         self.database = database
         self.configuration = configuration
+        if inspection_criteria is None:
+            criteria: dict[ComponentType, dict[str, object]] = {}
+            for route in configuration.component_routes:
+                station = configuration.station(route.machine_id)
+                if station is None:
+                    raise ValueError(f"missing component station {route.machine_id}")
+                criteria[route.component] = {
+                    "cycle_time_seconds": {
+                        "minimum": station.cycle_time_seconds,
+                        "maximum": station.cycle_time_seconds,
+                    },
+                    "operation_count": {
+                        "minimum": len(station.operations),
+                        "maximum": len(station.operations),
+                    },
+                    "repairable": True,
+                }
+            self._inspection_criteria = criteria
+        else:
+            self._inspection_criteria = {
+                component: dict(criteria)
+                for component, criteria in inspection_criteria.items()
+            }
+
+    def inspection_criteria(
+        self, component: ComponentType
+    ) -> dict[str, object]:
+        """Return the configured deterministic acceptance criteria."""
+
+        try:
+            return dict(self._inspection_criteria[component])
+        except KeyError as error:
+            raise ValueError(f"inspection criteria are not configured for {component}") from error
+
+    def simulated_measurements(
+        self, batch: ComponentBatch, *, repaired: bool = False
+    ) -> dict[str, object]:
+        """Generate deterministic measurements from the completed machine cycle."""
+
+        measurements: dict[str, object] = {
+            "cycle_time_seconds": batch.elapsed_processing_seconds,
+            "operation_count": len(batch.completed_operations),
+        }
+        criteria = self.inspection_criteria(batch.component)
+        if repaired:
+            repair_values = criteria.get("rework_measurements", {})
+            if isinstance(repair_values, Mapping):
+                measurements.update(repair_values)
+        return measurements
+
+    def evaluate_measurements(
+        self,
+        component: ComponentType,
+        measurements: Mapping[str, object],
+        *,
+        repaired: bool = False,
+    ) -> tuple[InspectionOutcome, str, bool | None]:
+        """Derive a QC decision by evaluating measurements against configured limits."""
+
+        criteria = self.inspection_criteria(component)
+        failures: list[str] = []
+        for name, limits in criteria.items():
+            if name in {"repairable", "rework_measurements"}:
+                continue
+            if isinstance(limits, Mapping):
+                measured = measurements.get(name)
+                minimum = limits.get("minimum")
+                maximum = limits.get("maximum")
+                if any(
+                    bound is not None
+                    and (
+                        isinstance(bound, bool)
+                        or not isinstance(bound, Real)
+                    )
+                    for bound in (minimum, maximum)
+                ):
+                    raise ValueError(f"numeric limits are invalid for {name}")
+                if (
+                    not isinstance(measured, Real)
+                    or isinstance(measured, bool)
+                    or (minimum is not None and measured < minimum)
+                    or (maximum is not None and measured > maximum)
+                ):
+                    failures.append(name)
+            elif measurements.get(name) != limits:
+                failures.append(name)
+        if not failures:
+            return InspectionOutcome.PASS, "", None
+
+        configured_repairable = criteria.get("repairable", True)
+        if not isinstance(configured_repairable, bool):
+            raise ValueError("component repairable criterion must be a boolean")
+        repairable = configured_repairable
+        if repaired or not repairable:
+            return (
+                InspectionOutcome.SCRAP_REQUIRED,
+                "Inspection criteria failed after repair: " + ", ".join(failures),
+                False,
+            )
+        return (
+            InspectionOutcome.REWORK_REQUIRED,
+            "Inspection criteria failed: " + ", ".join(failures),
+            True,
+        )
 
     def inspect(
         self,

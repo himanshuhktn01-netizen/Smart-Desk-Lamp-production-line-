@@ -104,14 +104,6 @@ class StateManager:
         except KeyError as error:
             raise ValueError(f"unknown machine: {machine_id}") from error
 
-    def clear_after_factory_reset(self, timestamp: Optional[datetime] = None) -> None:
-        """Synchronize cached machine states after the factory-reset transaction."""
-
-        changed_at = _aware_utc(timestamp or self._clock())
-        for machine_id in self._states:
-            self._states[machine_id] = MachineState.IDLE
-            self._state_since[machine_id] = changed_at
-
     def transitions(self, machine_id: Optional[str] = None) -> tuple[MachineStateTransition, ...]:
         """Return persisted machine-state changes in timestamp order."""
 

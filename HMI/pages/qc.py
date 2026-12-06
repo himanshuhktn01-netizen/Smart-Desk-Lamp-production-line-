@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from HMI.pages._base import DataPage
@@ -17,12 +19,14 @@ class QualityControlPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.components_page = DataPage(
             "Pending Component Inspections",
-            "These batches await an explicit quality decision.",
+            "Automatic demo mode records criteria-based measurements and outcomes; "
+            "manual inspection is available when it is disabled.",
             self,
         )
         self.final_page = DataPage(
             "Pending Final Tests",
-            "M06 results are explicit operator/service inputs; no result is inferred.",
+            "Automatic demo mode evaluates measured results against variant criteria; "
+            "manual test results remain available when it is disabled.",
             self,
         )
         self.history_page = DataPage(
@@ -71,6 +75,12 @@ class QualityControlPage(QWidget):
                     for value in (
                         item.get("defect_description"),
                         item.get("defect_reason"),
+                        (
+                            "Measurements: "
+                            + json.dumps(item.get("measured_values"), sort_keys=True)
+                            if item.get("measured_values") is not None
+                            else None
+                        ),
                     )
                     if value
                 ),
@@ -82,7 +92,29 @@ class QualityControlPage(QWidget):
                 item.get("lamp_id"),
                 item.get("outcome"),
                 item.get("tested_at"),
-                item.get("defect_reason"),
+                "; ".join(
+                    value
+                    for value in (
+                        item.get("defect_reason"),
+                        (
+                            "Measurements: "
+                            + json.dumps(
+                                [
+                                    {
+                                        "operation": operation["operation_name"],
+                                        "passed": operation["passed"],
+                                        "values": operation["measured_values"],
+                                    }
+                                    for operation in item.get("operations", [])
+                                ],
+                                sort_keys=True,
+                            )
+                            if item.get("operations")
+                            else None
+                        ),
+                    )
+                    if value
+                ),
             )
             for item in snapshot.get("final_test_records", [])
         ] + [

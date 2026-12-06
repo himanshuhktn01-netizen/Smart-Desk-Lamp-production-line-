@@ -759,6 +759,8 @@ class MESReportingService:
         self,
         report_type: ReportType | str,
         file_format: ReportFormat | str,
+        *,
+        output_directory: str | Path | None = None,
         **filters: object,
     ) -> Path:
         try:
@@ -785,7 +787,7 @@ class MESReportingService:
         }
         document = builders[selected_type](**filters)
         scope = "-".join(document.references) if document.references else document.title
-        return self._write(document, selected_format, scope)
+        return self._write(document, selected_format, scope, output_directory)
 
     def export_customer_order_report(
         self, customer_order_id: str, file_format: ReportFormat | str = ReportFormat.PDF
@@ -1317,15 +1319,33 @@ class MESReportingService:
         )
 
     def _write(
-        self, document: ReportDocument, file_format: ReportFormat, scope: str
+        self,
+        document: ReportDocument,
+        file_format: ReportFormat,
+        scope: str,
+        output_directory: str | Path | None = None,
     ) -> Path:
-        self.output_directory.mkdir(parents=True, exist_ok=True)
+        if output_directory is not None and not str(output_directory).strip():
+            raise ReportExportError("report save location must not be empty")
+        destination_directory = (
+            self.output_directory
+            if output_directory is None
+            else Path(output_directory).expanduser()
+        )
+        try:
+            if destination_directory.exists() and not destination_directory.is_dir():
+                raise NotADirectoryError("path exists but is not a folder")
+            destination_directory.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as error:
+            raise ReportExportError(
+                f"invalid report save location '{destination_directory}': {error}"
+            ) from error
         suffix = file_format.value
         filename = (
             f"{_safe_name(document.title)}-{_safe_name(scope)}.{suffix}"
         )
-        destination = self.output_directory / filename
-        temporary = self.output_directory / f".{uuid4().hex}.{suffix}"
+        destination = destination_directory / filename
+        temporary = destination_directory / f".{uuid4().hex}.{suffix}"
         try:
             if file_format is ReportFormat.CSV:
                 self._write_csv(document, temporary)
@@ -1336,7 +1356,8 @@ class MESReportingService:
             temporary.replace(destination)
         except (OSError, ValueError) as error:
             raise ReportExportError(
-                f"could not export {file_format.value.upper()} report to {destination}: {error}"
+                f"could not export {file_format.value.upper()} report to "
+                f"{destination}; verify the save location is writable: {error}"
             ) from error
         finally:
             if temporary.exists():

@@ -1053,6 +1053,7 @@ class ProductionTrackingService:
             "production.assembly_completed": "Final testing",
             "production.final_test_operations_completed": "Final testing",
             "production.packaging_completed": "Packaged",
+            "production.order_aborted": "Aborted / unfinished",
         }.get(event_type, "Production")
 
     @staticmethod
