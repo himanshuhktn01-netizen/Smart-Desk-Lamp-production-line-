@@ -7,9 +7,12 @@ from collections.abc import Callable
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (  
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -64,6 +67,8 @@ class MainWindow(QMainWindow):
         self._shutdown_requested = False
         self._last_snapshot: dict[str, object] | None = None
         self._fault_dialog: FaultDashboardDialog | None = None
+        self._clear_orders_dialog: QDialog | None = None
+        self._clear_preflight_pending = False
         self._nav_buttons: list[QPushButton] = []
         self._pages: list[QWidget] = []
 
@@ -110,6 +115,8 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
             if isinstance(page, MachineMonitorPage):
                 page.machine_action_requested.connect(self._machine_action)
+            elif isinstance(page, QualityControlPage):
+                page.decision_requested.connect(self._quality_decision)
         side_layout.addStretch(1)
         self.fault_button = QPushButton("Fault Dashboard", sidebar)
         self.fault_button.setObjectName("fault_dashboard_button")
@@ -141,6 +148,8 @@ class MainWindow(QMainWindow):
         self.start_button = QPushButton("Start")
         self.start_button.setObjectName("primary")
         self.stop_button = QPushButton("Stop (graceful)")
+        self.clear_previous_orders_button = QPushButton("Clear Previous Orders")
+        self.clear_previous_orders_button.setObjectName("danger")
         self.force_stop_button = QPushButton("Force Stop")
         self.force_stop_button.setObjectName("danger")
         self.reset_button = QPushButton("Reset")
@@ -150,6 +159,7 @@ class MainWindow(QMainWindow):
         for button in (
             self.start_button,
             self.stop_button,
+            self.clear_previous_orders_button,
             self.force_stop_button,
             self.reset_button,
             self.pause_button,
@@ -158,6 +168,7 @@ class MainWindow(QMainWindow):
             toolbar_layout.addWidget(button)
         self.start_button.clicked.connect(lambda: self._dispatch("start"))
         self.stop_button.clicked.connect(lambda: self._dispatch("stop"))
+        self.clear_previous_orders_button.clicked.connect(self._request_order_clear_preflight)
         self.force_stop_button.clicked.connect(self._confirm_force_stop)
         self.reset_button.clicked.connect(self._confirm_reset)
         self.pause_button.clicked.connect(lambda: self._dispatch("pause"))
@@ -186,6 +197,10 @@ class MainWindow(QMainWindow):
             self.worker.shutdown, Qt.ConnectionType.QueuedConnection
         )
         self.worker.snapshot_ready.connect(self._on_snapshot)
+        self.worker.order_clear_preflight_ready.connect(
+            self._on_order_clear_preflight
+        )
+        self.worker.orders_cleared.connect(self._on_orders_cleared)
         self.worker.error_occurred.connect(self._show_error)
         self.worker.operation_completed.connect(self._on_operation_completed)
         self.worker_thread.finished.connect(self.worker.deleteLater)
@@ -214,6 +229,121 @@ class MainWindow(QMainWindow):
         """Route an individual machine control through the production engine."""
 
         self._dispatch(action, machine_id)
+
+    def _quality_decision(
+        self,
+        batch_id: str,
+        outcome: str,
+        defect_description: str,
+        defect_reason: str,
+        repairable: object,
+    ) -> None:
+        """Route an explicitly confirmed QC decision to the worker-owned engine."""
+
+        self._dispatch(
+            "quality_decision",
+            batch_id,
+            outcome,
+            defect_description,
+            defect_reason,
+            repairable,
+        )
+
+    def _request_order_clear_preflight(self) -> None:
+        """Request a worker-thread safety check before showing the typed dialog."""
+
+        if self._clear_preflight_pending:
+            return
+        self._clear_preflight_pending = True
+        self._dispatch("inspect_order_clear")
+
+    def _on_order_clear_preflight(self, result: object) -> None:
+        self._clear_preflight_pending = False
+        if not isinstance(result, dict):
+            self._show_error("Unable to verify whether production orders can be cleared.")
+            return
+        order_count = int(result.get("order_count", 0))
+        blockers = result.get("blockers", ())
+        if not isinstance(blockers, (tuple, list)):
+            self._show_error("The order-clear safety check returned invalid data.")
+            return
+        if blockers:
+            message = QMessageBox(self)
+            message.setIcon(QMessageBox.Icon.Warning)
+            message.setWindowTitle("Cannot Clear Previous Orders")
+            message.setText(
+                f"Orders currently recorded: {order_count}.\n\n"
+                "Resolve these conditions first:\n• "
+                + "\n• ".join(str(blocker) for blocker in blockers)
+            )
+            message.setStandardButtons(QMessageBox.StandardButton.Ok)
+            message.open()
+            return
+        self._open_order_clear_confirmation(order_count)
+
+    def _open_order_clear_confirmation(self, order_count: int) -> None:
+        """Open a non-blocking typed confirmation dialog for the destructive action."""
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Clear Previous Orders")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        layout = QVBoxLayout(dialog)
+        count_label = QLabel(
+            f"Production orders that will be cleared: {order_count}",
+            dialog,
+        )
+        count_label.setObjectName("clear_order_count")
+        count_label.setWordWrap(True)
+        layout.addWidget(count_label)
+        explanation = QLabel(
+            "This removes the production orders and their direct job/interruption "
+            "records. Quality, inventory, finished-product, machine, and factory "
+            "audit history is retained.",
+            dialog,
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        layout.addWidget(QLabel("Type exactly CLEAR ALL ORDERS to continue:", dialog))
+        confirmation = QLineEdit(dialog)
+        confirmation.setObjectName("clear_orders_confirmation")
+        layout.addWidget(confirmation)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, dialog)
+        clear_button = buttons.addButton(
+            "Clear Orders", QDialogButtonBox.ButtonRole.DestructiveRole
+        )
+        clear_button.setObjectName("confirm_clear_orders")
+        clear_button.setEnabled(False)
+        confirmation.textChanged.connect(
+            lambda value: clear_button.setEnabled(value == "CLEAR ALL ORDERS")
+        )
+        clear_button.clicked.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.finished.connect(
+            lambda result, current=dialog, field=confirmation:
+            self._order_clear_dialog_finished(current, result, field.text())
+        )
+        self._clear_orders_dialog = dialog
+        dialog.open()
+
+    def _order_clear_dialog_finished(
+        self, dialog: QDialog, result: int, confirmation_text: str
+    ) -> None:
+        if self._clear_orders_dialog is dialog:
+            self._clear_orders_dialog = None
+        dialog.deleteLater()
+        if (
+            result == int(QDialog.DialogCode.Accepted)
+            and confirmation_text == "CLEAR ALL ORDERS"
+        ):
+            self._dispatch("clear_previous_orders", confirmation_text)
+
+    def _on_orders_cleared(self, order_count: int) -> None:
+        self.statusBar().showMessage(
+            f"Cleared {order_count} production order(s); production history and configuration retained.",
+            8000,
+        )
 
     def _confirm_force_stop(self) -> None:
         answer = QMessageBox.question(
@@ -269,6 +399,7 @@ class MainWindow(QMainWindow):
         self.resume_button.setEnabled(status == "HELD")
 
     def _show_error(self, message: str) -> None:
+        self._clear_preflight_pending = False
         self.error_banner.setText(message)
         self.error_banner.show()
         self.statusBar().showMessage(message)

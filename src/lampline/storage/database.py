@@ -11,6 +11,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from types import TracebackType
 from typing import Any, Iterator, Optional
 
@@ -27,7 +28,8 @@ from lampline.core.models import (
 
 
 SCHEMA_VERSION = 5
-DEFAULT_DATABASE_PATH = Path("data") / "lampline.db"
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "main-production.db"
 BUSY_TIMEOUT_SECONDS = 5.0
 
 _SCHEMA = (
@@ -501,20 +503,30 @@ class Database:
         self.path = Path(path)
         self.busy_timeout = busy_timeout
         self._connection: Optional[sqlite3.Connection] = None
+        self._connection_lock = RLock()
+        self._resolved_path: Optional[Path] = None
         if initialize:
             self.initialize()
 
     def initialize(self) -> None:
         """Create or migrate the database to the current schema version."""
 
+        with self._connection_lock:
+            self._initialize()
+
+    def _initialize(self) -> None:
+        """Create or migrate the database while holding its connection lock."""
+
         if self._connection is not None:
             return
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._resolved_path = self.path.resolve()
+        self._resolved_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(
-            self.path,
+            self._resolved_path,
             timeout=self.busy_timeout,
             isolation_level=None,
+            check_same_thread=False,
         )
         connection.row_factory = sqlite3.Row
         try:
@@ -557,8 +569,9 @@ class Database:
                     for statement in _MIGRATION_5:
                         connection.execute(statement)
                     connection.execute("PRAGMA user_version = 5")
-        except Exception:
+        except BaseException:
             connection.close()
+            self._resolved_path = None
             raise
 
         self._connection = connection
@@ -566,34 +579,50 @@ class Database:
     @staticmethod
     @contextmanager
     def _transaction_on(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-        """Run a transaction on a connection, rolling back if it fails."""
+        """Run an atomic transaction or nested savepoint on a connection."""
 
-        connection.execute("BEGIN IMMEDIATE")
+        nested = connection.in_transaction
+        savepoint = "database_nested_transaction"
+        if nested:
+            connection.execute(f"SAVEPOINT {savepoint}")
+        else:
+            connection.execute("BEGIN IMMEDIATE")
         try:
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
+            if nested:
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            else:
+                connection.commit()
+        except BaseException:
+            if nested:
+                connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            elif connection.in_transaction:
+                connection.rollback()
             raise
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Run a write transaction and roll it back if the body raises."""
 
-        with self._transaction_on(self._writer()) as connection:
-            yield connection
+        with self._connection_lock:
+            with self._transaction_on(self._writer()) as connection:
+                yield connection
 
     @contextmanager
     def read_connection(self) -> Iterator[sqlite3.Connection]:
         """Yield a short-lived connection that SQLite enforces as read-only."""
 
-        self._writer()
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(
-            uri,
-            uri=True,
-            timeout=self.busy_timeout,
-        )
+        with self._connection_lock:
+            self._writer()
+            if self._resolved_path is None:
+                raise RuntimeError("Database path is not initialized")
+            uri = f"{self._resolved_path.as_uri()}?mode=ro"
+            connection = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=self.busy_timeout,
+            )
         connection.row_factory = sqlite3.Row
         try:
             connection.execute(
@@ -607,14 +636,18 @@ class Database:
     def close(self) -> None:
         """Close the owned writer connection; repeated calls are harmless."""
 
-        if self._connection is not None:
-            self._connection.close()
-            self._connection = None
+        with self._connection_lock:
+            if self._connection is not None:
+                if self._connection.in_transaction:
+                    raise RuntimeError("Cannot close a database during a transaction")
+                self._connection.close()
+                self._connection = None
 
     def __enter__(self) -> Database:
         """Allow the database to be managed with a ``with`` statement."""
 
-        self._writer()
+        with self._connection_lock:
+            self._writer()
         return self
 
     def __exit__(

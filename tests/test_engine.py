@@ -358,6 +358,10 @@ def test_pacing_hold_and_speed_adjustment_are_deterministic(database):
     engine = engine_for(database)
     assert engine.pacing.simulation_speed == 12
     assert engine.set_simulation_speed(2) == 2
+    engine.request_production(
+        LampVariant.BASIC,
+        shipping_information={"destination": "Pacing test"},
+    )
     engine.start()
     assert engine.advance(3) == 6
     with pytest.raises(RuntimeError, match="only change while production is stopped"):
@@ -375,14 +379,28 @@ def test_pacing_hold_and_speed_adjustment_are_deterministic(database):
     engine.resume()
     assert engine.status is EngineStatus.RUNNING
     engine.stop()
+    assert engine.status is EngineStatus.STOPPING
+    engine.advance(6)
     assert engine.status is EngineStatus.STOPPED
     assert engine.set_simulation_speed(1) == 1
 
 
+def test_start_without_pending_demand_does_not_leave_engine_running(database):
+    engine = engine_for(database)
+
+    engine.start()
+
+    assert engine.status is EngineStatus.STOPPED
+    assert engine.list_orders() == ()
+
+
 def test_pacing_release_interval_matches_target_and_speed_range():
     pacing = ProductionPacing()
-    assert pacing.snapshot().target_lamps_per_hour == 10
+    assert pacing.snapshot().target_lamps_per_hour == pytest.approx(
+        3600 / M05_RELEASE_INTERVAL_SECONDS
+    )
     assert pacing.snapshot().release_interval_seconds == M05_RELEASE_INTERVAL_SECONDS
+    assert M05_RELEASE_INTERVAL_SECONDS == 69
     assert pacing.may_release_m05()
     pacing.record_m05_release()
     assert not pacing.may_release_m05()

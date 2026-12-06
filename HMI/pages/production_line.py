@@ -21,7 +21,8 @@ class ProductionLinePage(DataPage):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
             "Production Line",
-            "Orders are sourced from the production engine; this view does not create demand.",
+            "Automatic Basic Lamp demonstration uses M01–M07, simulated quality "
+            "decisions, replenished demo materials, and bounded recovery.",
             parent,
         )
         self.flow_panel = QFrame(self)
@@ -78,6 +79,10 @@ class ProductionLinePage(DataPage):
         downstream_scroll.setMinimumHeight(150)
         flow_layout.addWidget(downstream_scroll)
         self.content_layout.addWidget(self.flow_panel)
+        self.run_progress = QLabel("Basic Lamp demo run: not started", self)
+        self.run_progress.setObjectName("demo_run_progress")
+        self.run_progress.setWordWrap(True)
+        self.content_layout.addWidget(self.run_progress)
 
     @staticmethod
     def _scrollable_row(
@@ -116,6 +121,18 @@ class ProductionLinePage(DataPage):
 
     def update_snapshot(self, snapshot: dict[str, object]) -> None:
         """Render machine flow and persisted production orders."""
+
+        automation = snapshot.get("automatic_demo", {})
+        run = automation.get("run", {}) if isinstance(automation, dict) else {}
+        if isinstance(run, dict) and run.get("run_id"):
+            self.run_progress.setText(
+                "Basic Lamp run: "
+                f"{run.get('packaged_lamps', 0)}/{run.get('total_quantity', 0)} "
+                f"packaged · {run.get('remaining_quantity', 0)} remaining · "
+                f"{run.get('logical_order_count', 0)} logical orders"
+            )
+        else:
+            self.run_progress.setText("Basic Lamp demo run: not started")
 
         machines = {
             machine.get("machine_id"): machine

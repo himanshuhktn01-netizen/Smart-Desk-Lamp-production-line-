@@ -1,7 +1,9 @@
 """Unit tests for the SQLite persistence layer."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Event
 
 import pytest
 
@@ -157,6 +159,103 @@ def test_transaction_rolls_back_on_failure(database):
             raise RuntimeError("abort transaction")
 
     assert database.get_machine("rolled-back") is None
+
+
+def test_nested_transactions_rollback_only_inner_savepoint(database):
+    with database.transaction() as connection:
+        connection.execute("CREATE TABLE transaction_probe (value INTEGER)")
+        connection.execute("INSERT INTO transaction_probe VALUES (1)")
+        with pytest.raises(RuntimeError, match="abort nested transaction"):
+            with database.transaction() as nested:
+                nested.execute("INSERT INTO transaction_probe VALUES (2)")
+                raise RuntimeError("abort nested transaction")
+        connection.execute("INSERT INTO transaction_probe VALUES (3)")
+        with database.transaction() as nested:
+            nested.execute("INSERT INTO transaction_probe VALUES (4)")
+
+    with database.read_connection() as connection:
+        values = [
+            row["value"]
+            for row in connection.execute(
+                "SELECT value FROM transaction_probe ORDER BY value"
+            )
+        ]
+    assert values == [1, 3, 4]
+
+
+def test_transaction_rolls_back_for_base_exception(database):
+    class AbortTransaction(BaseException):
+        pass
+
+    with pytest.raises(AbortTransaction):
+        with database.transaction() as connection:
+            connection.execute("CREATE TABLE rollback_probe (value INTEGER)")
+            raise AbortTransaction
+
+    assert not database._writer().in_transaction
+    with database.read_connection() as connection:
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'rollback_probe'"
+        ).fetchone() is None
+
+
+def test_concurrent_writer_transactions_are_serialized(database):
+    with database.transaction() as connection:
+        connection.execute(
+            "CREATE TABLE concurrent_probe (value INTEGER PRIMARY KEY)"
+        )
+
+    def insert_values(start: int) -> None:
+        for value in range(start, start + 25):
+            with database.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO concurrent_probe (value) VALUES (?)", (value,)
+                )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = (
+            executor.submit(insert_values, 0),
+            executor.submit(insert_values, 25),
+        )
+        for future in futures:
+            future.result()
+
+    with database.read_connection() as connection:
+        values = [
+            row["value"]
+            for row in connection.execute(
+                "SELECT value FROM concurrent_probe ORDER BY value"
+            )
+        ]
+    assert values == list(range(50))
+
+
+def test_close_waits_until_active_transaction_finishes(database):
+    close_started = Event()
+
+    def close_database() -> None:
+        close_started.set()
+        database.close()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with database.transaction() as connection:
+            connection.execute(
+                "CREATE TABLE close_probe (value INTEGER PRIMARY KEY)"
+            )
+            close_future = executor.submit(close_database)
+            assert close_started.wait(timeout=1)
+            assert not close_future.done()
+            connection.execute("INSERT INTO close_probe VALUES (1)")
+        close_future.result()
+
+    reopened = Database(database.path)
+    try:
+        with reopened.read_connection() as connection:
+            assert connection.execute(
+                "SELECT value FROM close_probe"
+            ).fetchone()["value"] == 1
+    finally:
+        reopened.close()
 
 
 def test_read_connections_are_genuinely_read_only(database):

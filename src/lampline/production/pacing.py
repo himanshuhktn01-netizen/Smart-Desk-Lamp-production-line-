@@ -7,9 +7,18 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Optional
 
+from lampline.production.stations import PRODUCTION_CONFIGURATION
 
-TARGET_LAMPS_PER_HOUR = 10
-M05_RELEASE_INTERVAL_SECONDS = 360.0
+_M05_STATION = PRODUCTION_CONFIGURATION.station(
+    PRODUCTION_CONFIGURATION.assembly_machine_id
+)
+if _M05_STATION is None:
+    raise ValueError("the configured assembly station is missing")
+
+M05_RELEASE_INTERVAL_SECONDS = (
+    _M05_STATION.cycle_time_seconds / _M05_STATION.capacity
+)
+TARGET_LAMPS_PER_HOUR = 3600.0 / M05_RELEASE_INTERVAL_SECONDS
 DEFAULT_SIMULATION_SPEED = 12.0
 MIN_SIMULATION_SPEED = 1.0
 MAX_SIMULATION_SPEED = 20.0
@@ -19,7 +28,7 @@ MAX_SIMULATION_SPEED = 20.0
 class PacingSnapshot:
     """Observable pacing configuration and simulation clock state."""
 
-    target_lamps_per_hour: int
+    target_lamps_per_hour: float
     release_interval_seconds: float
     simulation_speed: float
     simulation_time_seconds: float
@@ -35,9 +44,13 @@ class ProductionPacing:
         simulation_speed: float = DEFAULT_SIMULATION_SPEED,
         simulation_time_seconds: float = 0.0,
         last_m05_release_seconds: Optional[float] = None,
+        release_interval_seconds: float = M05_RELEASE_INTERVAL_SECONDS,
     ) -> None:
         self._validate_speed(simulation_speed)
         self._validate_elapsed(simulation_time_seconds, "simulation time")
+        self._validate_elapsed(release_interval_seconds, "release interval")
+        if release_interval_seconds <= 0:
+            raise ValueError("release interval must be positive")
         if last_m05_release_seconds is not None:
             self._validate_elapsed(last_m05_release_seconds, "last release time")
             if last_m05_release_seconds > simulation_time_seconds:
@@ -45,6 +58,7 @@ class ProductionPacing:
         self.simulation_speed = float(simulation_speed)
         self.simulation_time_seconds = float(simulation_time_seconds)
         self.last_m05_release_seconds = last_m05_release_seconds
+        self.release_interval_seconds = float(release_interval_seconds)
 
     @staticmethod
     def _validate_speed(speed: Real) -> None:
@@ -107,7 +121,7 @@ class ProductionPacing:
             return True
         return (
             now - self.last_m05_release_seconds
-            >= M05_RELEASE_INTERVAL_SECONDS
+            >= self.release_interval_seconds
         )
 
     def record_m05_release(self, simulation_time_seconds: Optional[float] = None) -> None:
@@ -127,8 +141,8 @@ class ProductionPacing:
         """Return immutable pacing information for monitoring and tests."""
 
         return PacingSnapshot(
-            target_lamps_per_hour=TARGET_LAMPS_PER_HOUR,
-            release_interval_seconds=M05_RELEASE_INTERVAL_SECONDS,
+            target_lamps_per_hour=3600.0 / self.release_interval_seconds,
+            release_interval_seconds=self.release_interval_seconds,
             simulation_speed=self.simulation_speed,
             simulation_time_seconds=self.simulation_time_seconds,
             last_m05_release_seconds=self.last_m05_release_seconds,

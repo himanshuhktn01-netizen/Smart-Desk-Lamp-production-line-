@@ -13,7 +13,13 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+)
 
 from HMI.main_window import PAGE_LABELS, MainWindow
 from HMI.pages.machine_monitor import MachineMonitorPage
@@ -158,6 +164,8 @@ def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any
     window = MainWindow(lambda: make_services(str(tmp_path / "line.db")))
     window.show()
     assert wait_until(application, lambda: window._last_snapshot is not None)
+    assert window.clear_previous_orders_button.text() == "Clear Previous Orders"
+    assert window.clear_previous_orders_button.objectName() == "danger"
     assert len(window._pages) == len(PAGE_LABELS) == 6
     assert window.stack.count() == 6
     assert tuple(button.text() for button in window._nav_buttons) == PAGE_LABELS
@@ -165,6 +173,8 @@ def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any
     for index, button in enumerate(window._nav_buttons):
         button.click()
         assert window.stack.currentIndex() == index
+        assert window.clear_previous_orders_button.isVisible()
+        assert window.clear_previous_orders_button.parentWidget() is not window.stack
 
     window.fault_button.click()
     application.processEvents()
@@ -173,6 +183,52 @@ def test_window_has_six_navigable_pages(application: QApplication, tmp_path: Any
     assert "not authenticated or configured" in window._fault_dialog.authorization_notice.text()
     window.close()
     assert not window.worker_thread.isRunning()
+
+
+def test_clear_orders_dialog_displays_count_and_requires_exact_phrase(
+    application: QApplication,
+    tmp_path: Any,
+) -> None:
+    """The global destructive action shows a count and gates on exact text."""
+
+    database_path = tmp_path / "clear-dialog.db"
+
+    def factory() -> RuntimeServices:
+        database = Database(database_path)
+        seeded_engine = ProductionEngine(database)
+        seeded_engine.request_production(
+            LampVariant.BASIC,
+            shipping_information={"source": "clear dialog test"},
+        )
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE machine_runtime_jobs SET status = 'COMPLETED'"
+            )
+            connection.execute(
+                "UPDATE production_orders SET status = 'PACKAGED'"
+            )
+        engine = ProductionEngine(database)
+        return RuntimeServices(database, engine, engine.fault_manager)
+
+    window = MainWindow(factory)
+    window.show()
+    assert wait_until(application, lambda: window._last_snapshot is not None)
+    window.clear_previous_orders_button.click()
+    assert wait_until(application, lambda: window._clear_orders_dialog is not None)
+    dialog = window._clear_orders_dialog
+    assert dialog is not None
+    count_label = dialog.findChild(QLabel, "clear_order_count")
+    confirmation = dialog.findChild(QLineEdit, "clear_orders_confirmation")
+    clear_button = dialog.findChild(QPushButton, "confirm_clear_orders")
+    assert count_label is not None and count_label.text().endswith("1")
+    assert confirmation is not None and clear_button is not None
+    assert not clear_button.isEnabled()
+    confirmation.setText("CLEAR ALL ORDER")
+    assert not clear_button.isEnabled()
+    confirmation.setText("CLEAR ALL ORDERS")
+    assert clear_button.isEnabled()
+    dialog.reject()
+    window.close()
 
 
 def test_default_service_factory_starts_with_engine_owned_fault_manager(
@@ -192,7 +248,11 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     }
     assert machine_by_id["M01"]["cycle_time_seconds"] == 40
     assert machine_by_id["M01"]["capacity"] == 1
-    assert window._last_snapshot["pacing"]["target_lamps_per_hour"] == 10
+    assert window._last_snapshot["pacing"]["target_lamps_per_hour"] == pytest.approx(
+        3600 / 69
+    )
+    assert window._last_snapshot["pacing"]["release_interval_seconds"] == 69
+    assert not hasattr(window, "factory_reset_button")
     window.navigate_to(1)
     line_page = window._pages[1]
     assert set(line_page.component_cards) == {"M01", "M02", "M03", "M04"}

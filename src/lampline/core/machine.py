@@ -286,6 +286,21 @@ class MachineRuntime:
             raise ValueError(f"duplicate runtime job: {job.job_id}")
         self._jobs[job.job_id] = job
 
+    def remove_terminal_jobs_for_orders(self, order_ids: set[str]) -> None:
+        """Forget persisted jobs for cleared orders after their DB transaction commits."""
+
+        terminal = {
+            RuntimeJobStatus.COMPLETED,
+            RuntimeJobStatus.INTERRUPTED,
+            RuntimeJobStatus.SCRAPPED,
+        }
+        for job_id, job in tuple(self._jobs.items()):
+            if job.order_id not in order_ids:
+                continue
+            if job.status not in terminal:
+                raise RuntimeError("cannot remove an unfinished runtime job")
+            del self._jobs[job_id]
+
     def activate_available(self) -> tuple[RuntimeJob, ...]:
         """Start queued jobs until all configured capacity slots are occupied."""
 

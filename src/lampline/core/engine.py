@@ -59,7 +59,7 @@ from lampline.production.quality import (
     QualityControl,
     QualityInspection,
 )
-from lampline.production.rework import ReworkManager, ReworkRecord
+from lampline.production.rework import ReworkManager, ReworkRecord, ScrapRecord
 from lampline.production.stations import (
     PRODUCTION_CONFIGURATION,
     ProductionConfiguration,
@@ -194,10 +194,18 @@ class ProductionEngine:
         final_testing: Optional[FinalTesting] = None,
         packaging: Optional[Packaging] = None,
         fault_authorize: Optional[AuthorizationCheck] = None,
+        max_component_replacements: int = 2,
     ) -> None:
+        if (
+            isinstance(max_component_replacements, bool)
+            or not isinstance(max_component_replacements, int)
+            or max_component_replacements < 0
+        ):
+            raise ValueError("max_component_replacements must be a non-negative integer")
         self.database = database
         self.configuration = configuration
         self._clock = clock
+        self.max_component_replacements = max_component_replacements
         self._manufacturer = ComponentManufacturer(configuration)
         self.inventory = inventory or InventoryManager(
             database, configuration=configuration
@@ -287,10 +295,19 @@ class ProductionEngine:
                 "SELECT * FROM engine_runtime_state WHERE singleton_id = 1"
             ).fetchone()
         self._status = EngineStatus(row["status"])
+        assembly_station = self.configuration.station(
+            self.configuration.assembly_machine_id
+        )
+        if assembly_station is None:
+            raise ValueError("the configured assembly station is missing")
         self._pacing = ProductionPacing(
             simulation_speed=row["speed"],
             simulation_time_seconds=row["simulation_time_seconds"],
             last_m05_release_seconds=row["last_assembly_release_seconds"],
+            release_interval_seconds=(
+                assembly_station.cycle_time_seconds
+                / self._runtimes[assembly_station.machine_id].capacity
+            ),
         )
 
     def _recover_unclean_run(self) -> None:
@@ -451,6 +468,7 @@ class ProductionEngine:
         quantity: int = 1,
         *,
         shipping_information: Mapping[str, object],
+        use_approved_fifo_stock: bool = False,
     ) -> tuple[str, ...]:
         """Create explicit unit orders; no products are generated without demand."""
 
@@ -462,8 +480,23 @@ class ProductionEngine:
             raise ValueError(f"unknown lamp variant: {variant}") from error
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
             raise ValueError("production quantity must be a positive integer")
+        if not isinstance(use_approved_fifo_stock, bool):
+            raise ValueError("use_approved_fifo_stock must be a bool")
+        if use_approved_fifo_stock and quantity != 1:
+            raise ValueError("approved FIFO allocation is limited to one lamp per request")
         if not isinstance(shipping_information, Mapping) or not shipping_information:
             raise ValueError("shipping information must be a non-empty mapping")
+        if use_approved_fifo_stock and any(
+            order.status
+            not in {
+                ProductionOrderStatus.PACKAGED,
+                ProductionOrderStatus.SCRAPPED,
+            }
+            for order in self.list_orders()
+        ):
+            raise RuntimeError(
+                "approved FIFO allocation requires no unfinished production orders"
+            )
         try:
             shipping_json = json.dumps(
                 dict(shipping_information), separators=(",", ":"), allow_nan=False
@@ -520,9 +553,87 @@ class ProductionEngine:
                 )
         for job in queued_jobs:
             self._runtimes[job.machine_id].enqueue(job)
+        if use_approved_fifo_stock:
+            self.allocate_approved_fifo_stock(order_ids)
         if self._status is EngineStatus.RUNNING:
             self._schedule_work(set())
         return order_ids
+
+    def allocate_approved_fifo_stock(self, order_ids: Iterable[str]) -> None:
+        """Assign unreserved FIFO BIN batches to queued component jobs."""
+
+        selected_order_ids = tuple(dict.fromkeys(order_ids))
+        if not selected_order_ids:
+            return
+        order_statuses = {
+            order.order_id: order.status for order in self.list_orders()
+        }
+        missing_order_ids = set(selected_order_ids) - order_statuses.keys()
+        if missing_order_ids:
+            raise ValueError(f"unknown production order: {min(missing_order_ids)}")
+        terminal_statuses = {
+            ProductionOrderStatus.PACKAGED,
+            ProductionOrderStatus.SCRAPPED,
+        }
+        active_statuses = {
+            status.value
+            for status in ProductionOrderStatus
+            if status not in terminal_statuses
+        }
+
+        for route in self.configuration.component_routes:
+            stock = self.inventory.get_bin(route.component)
+            if not stock.batch_ids:
+                continue
+            with self.database.read_connection() as connection:
+                allocated_rows = connection.execute(
+                    """
+                    SELECT json_extract(events.details_json, '$.batch_id') AS batch_id
+                    FROM factory_events AS events
+                    JOIN production_orders AS orders
+                        ON orders.order_id = json_extract(events.details_json, '$.order_id')
+                    WHERE events.event_type = 'production.component_allocated_from_bin'
+                        AND json_extract(events.details_json, '$.component_type') = ?
+                        AND orders.status IN ({})
+                    """.format(",".join("?" for _ in active_statuses)),
+                    (route.component.value, *sorted(active_statuses)),
+                ).fetchall()
+            reserved_batch_ids = {
+                row["batch_id"]
+                for row in allocated_rows
+                if row["batch_id"] in stock.batch_ids
+            }
+            available_batch_ids = tuple(
+                batch_id
+                for batch_id in stock.batch_ids
+                if batch_id not in reserved_batch_ids
+            )
+            runtime = self._runtimes[route.machine_id]
+            jobs_by_order = {
+                job.order_id: job
+                for job in runtime.jobs
+                if job.kind is JobKind.COMPONENT
+                and job.component_type is route.component
+                and job.status is RuntimeJobStatus.QUEUED
+                and job.subject_id is None
+                and job.order_id in selected_order_ids
+            }
+            candidate_jobs = [
+                jobs_by_order[order_id]
+                for order_id in selected_order_ids
+                if order_id in jobs_by_order
+            ]
+            for job, batch_id in zip(candidate_jobs, available_batch_ids):
+                job.status = RuntimeJobStatus.COMPLETED
+                self._persist_job(job)
+                self._record_event(
+                    "production.component_allocated_from_bin",
+                    {
+                        "order_id": job.order_id,
+                        "component_type": route.component.value,
+                        "batch_id": batch_id,
+                    },
+                )
 
     def get_order(self, order_id: str) -> Optional[ProductionOrder]:
         """Retrieve one production order and its current status."""
@@ -542,6 +653,177 @@ class ProductionEngine:
             ).fetchall()
         return tuple(self._order_from_row(row) for row in rows)
 
+    def order_clear_status(self) -> tuple[int, tuple[str, ...]]:
+        """Return the persisted order count and blockers for a safe order clear."""
+
+        with self.database.read_connection() as connection:
+            return self._order_clear_status_on(connection)
+
+    def clear_previous_orders(self, confirmation_text: str) -> int:
+        """Delete orders and their direct FK dependents in one audited transaction."""
+
+        if confirmation_text != "CLEAR ALL ORDERS":
+            raise ValueError("confirmation text must exactly match CLEAR ALL ORDERS")
+
+        now = self._now()
+        with self.database.transaction() as connection:
+            order_count, blockers = self._order_clear_status_on(connection)
+            if blockers:
+                raise RuntimeError(
+                    "Cannot clear previous orders: " + "; ".join(blockers)
+                )
+
+            order_ids = tuple(
+                row["order_id"]
+                for row in connection.execute(
+                    "SELECT order_id FROM production_orders ORDER BY requested_at, order_id"
+                ).fetchall()
+            )
+            if order_ids:
+                connection.execute(
+                    "DELETE FROM machine_interruption_records "
+                    "WHERE order_id IN (SELECT order_id FROM production_orders)"
+                )
+                connection.execute(
+                    "DELETE FROM machine_runtime_jobs "
+                    "WHERE order_id IN (SELECT order_id FROM production_orders)"
+                )
+                connection.execute("DELETE FROM production_orders")
+
+            self._insert_event(
+                connection,
+                FactoryEvent(
+                    timestamp=now,
+                    event_type="production.orders_cleared",
+                    details={
+                        "order_count": order_count,
+                        "order_ids": list(order_ids),
+                    },
+                ),
+            )
+            foreign_key_violations = connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+            if foreign_key_violations:
+                raise RuntimeError(
+                    "Clearing orders would leave foreign-key violations"
+                )
+
+        cleared_order_ids = set(order_ids)
+        for runtime in self._runtimes.values():
+            runtime.remove_terminal_jobs_for_orders(cleared_order_ids)
+        return order_count
+
+    def _order_clear_status_on(
+        self, connection: sqlite3.Connection
+    ) -> tuple[int, tuple[str, ...]]:
+        """Evaluate both persisted and in-memory production interlocks."""
+
+        order_count = int(
+            connection.execute("SELECT COUNT(*) FROM production_orders").fetchone()[0]
+        )
+        blockers: list[str] = []
+        if self._status is not EngineStatus.STOPPED:
+            blockers.append("production must be fully STOPPED")
+        if any(runtime.running_jobs for runtime in self._runtimes.values()):
+            blockers.append("one or more machine operations are still active")
+
+        job_counts = {
+            row["status"]: int(row["job_count"])
+            for row in connection.execute(
+                """
+                SELECT status, COUNT(*) AS job_count
+                FROM machine_runtime_jobs
+                GROUP BY status
+                """
+            ).fetchall()
+        }
+        active_count = job_counts.get(RuntimeJobStatus.RUNNING.value, 0)
+        if active_count and not any(
+            "operations are still active" in blocker for blocker in blockers
+        ):
+            blockers.append("one or more machine operations are still active")
+        unfinished_statuses = {
+            status: count
+            for status, count in job_counts.items()
+            if status
+            not in {
+                RuntimeJobStatus.COMPLETED.value,
+                RuntimeJobStatus.INTERRUPTED.value,
+                RuntimeJobStatus.SCRAPPED.value,
+            }
+        }
+        in_memory_unfinished = sum(
+            1
+            for runtime in self._runtimes.values()
+            for job in runtime.jobs
+            if job.status
+            not in {
+                RuntimeJobStatus.COMPLETED,
+                RuntimeJobStatus.INTERRUPTED,
+                RuntimeJobStatus.SCRAPPED,
+            }
+        )
+        if unfinished_statuses or in_memory_unfinished:
+            status_summary = ", ".join(
+                f"{status}: {count}"
+                for status, count in sorted(unfinished_statuses.items())
+            )
+            detail = (
+                f" ({status_summary})"
+                if status_summary
+                else f" ({in_memory_unfinished} in-memory job(s))"
+            )
+            blockers.append("active or waiting production jobs remain" + detail)
+
+        unresolved_interruptions = int(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM machine_interruption_records
+                WHERE resolved_at IS NULL
+                """
+            ).fetchone()[0]
+        )
+        if unresolved_interruptions:
+            blockers.append(
+                f"{unresolved_interruptions} interrupted job(s) still require recovery"
+            )
+
+        pending_rework = int(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM rework_records
+                WHERE status IN ('OPEN', 'AWAITING_REINSPECTION')
+                """
+            ).fetchone()[0]
+        )
+        if pending_rework:
+            blockers.append(
+                f"{pending_rework} component rework item(s) remain unresolved"
+            )
+
+        pending_qc = job_counts.get(RuntimeJobStatus.WAITING_QC.value, 0)
+        if pending_qc:
+            blockers.append(f"{pending_qc} component batch(es) still await QC")
+
+        unfinished_orders = int(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM production_orders
+                WHERE status NOT IN (?, ?)
+                """,
+                (
+                    ProductionOrderStatus.PACKAGED.value,
+                    ProductionOrderStatus.SCRAPPED.value,
+                ),
+            ).fetchone()[0]
+        )
+        if unfinished_orders:
+            blockers.append(
+                f"{unfinished_orders} production order(s) are not complete or scrapped"
+            )
+        return order_count, tuple(blockers)
+
     @staticmethod
     def _order_from_row(row: sqlite3.Row) -> ProductionOrder:
         return ProductionOrder(
@@ -560,6 +842,8 @@ class ProductionEngine:
             return
         if self._status is not EngineStatus.STOPPED:
             raise RuntimeError(f"cannot start production from {self._status.value}")
+        if not self._has_pending_production_demand():
+            return
         self._machine_pause_requested.clear()
         for machine_id, runtime in self._runtimes.items():
             if machine_id in self._machine_fault_holds:
@@ -835,7 +1119,7 @@ class ProductionEngine:
                             "duration_seconds": operation.duration_seconds,
                         },
                     )
-            self._persist_runtime_and_clock()
+            self._persist_runtime_and_clock(active)
             for job in completed:
                 if job.status is RuntimeJobStatus.RUNNING:
                     self._handle_completed_job(job)
@@ -845,8 +1129,11 @@ class ProductionEngine:
                 self._finish_stop("graceful stop completed")
                 break
 
-        self._refresh_machine_states()
-        self._persist_engine_state()
+        if self._status is EngineStatus.RUNNING:
+            self._stop_when_no_pending_demand()
+        if self._status is not EngineStatus.STOPPED:
+            self._refresh_machine_states()
+            self._persist_engine_state()
         return requested - remaining
 
     def actual_output_count(self) -> int:
@@ -889,9 +1176,23 @@ class ProductionEngine:
         defect_reason: str = "",
         repairable: Optional[bool] = None,
         inspected_at: Optional[datetime] = None,
+        decision_source: Optional[str] = None,
+        decision_reason: str = "",
+        simulated_measurements: Optional[Mapping[str, object]] = None,
     ) -> QualityInspection:
         """Persist an explicit QC decision and route approved/failed batches."""
 
+        if decision_source is not None and not decision_source.strip():
+            raise ValueError("decision_source must not be blank")
+        if simulated_measurements is not None:
+            if not isinstance(simulated_measurements, Mapping):
+                raise ValueError("simulated_measurements must be a mapping")
+            try:
+                json.dumps(dict(simulated_measurements), allow_nan=False)
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    "simulated_measurements must be JSON serializable"
+                ) from error
         job = self._component_job(batch_id)
         if job.status is not RuntimeJobStatus.WAITING_QC:
             raise ValueError("component batch is not awaiting a QC decision")
@@ -924,6 +1225,7 @@ class ProductionEngine:
             )
 
         disposition = self.rework.process_inspection(inspection)
+        replacement_queued = True
         if inspection.outcome is InspectionOutcome.PASS:
             try:
                 self.inventory.deposit(batch_id, job.component_type)
@@ -937,39 +1239,70 @@ class ProductionEngine:
             else:
                 job.status = RuntimeJobStatus.COMPLETED
         elif inspection.outcome is InspectionOutcome.REWORK_REQUIRED:
-            job.status = RuntimeJobStatus.WAITING_REWORK
+            if isinstance(disposition, ScrapRecord):
+                job.status = RuntimeJobStatus.SCRAPPED
+                replacement_queued = self._queue_replacement_component(
+                    job,
+                    decision_source=decision_source,
+                    decision_reason=decision_reason,
+                )
+            else:
+                job.status = RuntimeJobStatus.WAITING_REWORK
         else:
             job.status = RuntimeJobStatus.SCRAPPED
-            self._queue_replacement_component(job)
+            replacement_queued = self._queue_replacement_component(
+                job,
+                decision_source=decision_source,
+                decision_reason=decision_reason,
+            )
 
         self._persist_job(job)
         self._set_order_status(
             job.order_id,
-            ProductionOrderStatus.COMPONENTS_IN_PROGRESS
-            if inspection.outcome is InspectionOutcome.SCRAP_REQUIRED
-            else (
-                ProductionOrderStatus.WAITING_REWORK
-                if inspection.outcome is InspectionOutcome.REWORK_REQUIRED
-                else ProductionOrderStatus.WAITING_QC
+            (
+                ProductionOrderStatus.COMPONENTS_IN_PROGRESS
+                if (
+                    inspection.outcome is InspectionOutcome.SCRAP_REQUIRED
+                    or isinstance(disposition, ScrapRecord)
+                )
+                else (
+                    ProductionOrderStatus.WAITING_REWORK
+                    if inspection.outcome is InspectionOutcome.REWORK_REQUIRED
+                    else ProductionOrderStatus.WAITING_QC
+                )
             ),
         )
+        event_details: dict[str, object] = {
+            "order_id": job.order_id,
+            "batch_id": batch_id,
+            "component_type": job.component_type.value,
+            "inspection_id": inspection.inspection_id,
+            "outcome": inspection.outcome.value,
+            "disposition_id": (
+                disposition.rework_id
+                if isinstance(disposition, ReworkRecord)
+                else getattr(disposition, "scrap_id", None)
+            ),
+            "disposition_type": (
+                "rework"
+                if isinstance(disposition, ReworkRecord)
+                else "scrap"
+                if isinstance(disposition, ScrapRecord)
+                else None
+            ),
+            "decision_source": decision_source or "operator",
+            "decision_reason": decision_reason,
+        }
+        if simulated_measurements is not None:
+            event_details["simulated_measurements"] = dict(simulated_measurements)
         self._record_event(
             "quality.component_inspected",
-            {
-                "order_id": job.order_id,
-                "batch_id": batch_id,
-                "component_type": job.component_type.value,
-                "inspection_id": inspection.inspection_id,
-                "outcome": inspection.outcome.value,
-                "disposition_id": (
-                    disposition.rework_id
-                    if isinstance(disposition, ReworkRecord)
-                    else getattr(disposition, "scrap_id", None)
-                ),
-            },
+            event_details,
         )
         if self._status is EngineStatus.RUNNING:
             self._schedule_work(set())
+        if not replacement_queued:
+            self._mark_order_scrapped_if_replacement_exhausted(job.order_id)
         return inspection
 
     def complete_component_rework(
@@ -978,9 +1311,12 @@ class ProductionEngine:
         repair_actions: str,
         *,
         repaired_at: Optional[datetime] = None,
+        decision_source: Optional[str] = None,
     ) -> ReworkRecord:
         """Record external repair actions and return the batch for QC reinspection."""
 
+        if decision_source is not None and not decision_source.strip():
+            raise ValueError("decision_source must not be blank")
         job = self._component_job(batch_id)
         if job.status is not RuntimeJobStatus.WAITING_REWORK:
             raise ValueError("component batch is not waiting for rework")
@@ -997,6 +1333,7 @@ class ProductionEngine:
                 "batch_id": batch_id,
                 "rework_id": record.rework_id,
                 "repair_actions": record.repair_actions,
+                "decision_source": decision_source or "operator",
             },
         )
         return record
@@ -1027,9 +1364,23 @@ class ProductionEngine:
         *,
         defect_reason: str = "",
         tested_at: Optional[datetime] = None,
+        decision_source: Optional[str] = None,
+        decision_reason: str = "",
+        simulated_measurements: Optional[Mapping[str, object]] = None,
     ) -> FinalTestRecord:
         """Persist explicit M06 results; only PASS queues packaging."""
 
+        if decision_source is not None and not decision_source.strip():
+            raise ValueError("decision_source must not be blank")
+        if simulated_measurements is not None:
+            if not isinstance(simulated_measurements, Mapping):
+                raise ValueError("simulated_measurements must be a mapping")
+            try:
+                json.dumps(dict(simulated_measurements), allow_nan=False)
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    "simulated_measurements must be JSON serializable"
+                ) from error
         job = next(
             (
                 candidate
@@ -1064,23 +1415,37 @@ class ProductionEngine:
             self._set_order_status(order_id, ProductionOrderStatus.WAITING_FINAL_REWORK)
         else:
             self._set_order_status(order_id, ProductionOrderStatus.SCRAPPED)
+        event_details: dict[str, object] = {
+            "order_id": order_id,
+            "lamp_id": record.lamp_id,
+            "test_id": record.test_id,
+            "outcome": record.outcome.value,
+            "defect_reason": record.defect_reason,
+            "decision_source": decision_source or "operator",
+            "decision_reason": decision_reason,
+        }
+        if simulated_measurements is not None:
+            event_details["simulated_measurements"] = dict(simulated_measurements)
         self._record_event(
             "quality.final_test_recorded",
-            {
-                "order_id": order_id,
-                "lamp_id": record.lamp_id,
-                "test_id": record.test_id,
-                "outcome": record.outcome.value,
-                "defect_reason": record.defect_reason,
-            },
+            event_details,
         )
         if self._status is EngineStatus.RUNNING:
             self._schedule_work(set())
+            self._stop_when_no_pending_demand()
         return record
 
-    def resubmit_after_final_rework(self, order_id: str) -> str:
+    def resubmit_after_final_rework(
+        self,
+        order_id: str,
+        *,
+        repair_actions: str = "",
+        decision_source: Optional[str] = None,
+    ) -> str:
         """Queue a full M06 re-test after externally completed product rework."""
 
+        if decision_source is not None and not decision_source.strip():
+            raise ValueError("decision_source must not be blank")
         order = self.get_order(order_id)
         if order is None or order.status is not ProductionOrderStatus.WAITING_FINAL_REWORK:
             raise ValueError("order is not awaiting final product rework")
@@ -1103,6 +1468,16 @@ class ProductionEngine:
             row["lamp_id"],
         )
         self._set_order_status(order_id, ProductionOrderStatus.TESTING)
+        if repair_actions or decision_source is not None:
+            self._record_event(
+                "production.final_rework_completed",
+                {
+                    "order_id": order_id,
+                    "lamp_id": row["lamp_id"],
+                    "repair_actions": repair_actions,
+                    "decision_source": decision_source or "operator",
+                },
+            )
         if self._status is EngineStatus.RUNNING:
             self._schedule_work(set())
         return job_id
@@ -1360,6 +1735,15 @@ class ProductionEngine:
         )
         if self._status is EngineStatus.RUNNING:
             self._schedule_work(set())
+        elif (
+            self._status is EngineStatus.STOPPED
+            and not self._has_pending_production_demand()
+        ):
+            self._transition(
+                machine_id,
+                MachineState.IDLE,
+                "fault recovery completed with no pending production demand",
+            )
         else:
             self._refresh_machine_states()
 
@@ -1460,10 +1844,7 @@ class ProductionEngine:
                             self._block_reasons[route.machine_id] = (
                                 f"approved BIN for {route.component.value} is full"
                             )
-                            self._set_order_status(
-                                job.order_id, ProductionOrderStatus.WAITING_COMPONENTS
-                            )
-                            continue
+                            break
                     except ValueError:
                         raise
                     batch = self._manufacturer.create_batch(route.component)
@@ -1490,6 +1871,14 @@ class ProductionEngine:
             return
         runtime = self._runtimes[self.configuration.assembly_machine_id]
         if runtime.available_capacity == 0:
+            return
+        if any(
+            self.inventory.get_bin(component).quantity < quantity
+            for component, quantity in self.configuration.required_components
+        ):
+            self._block_reasons[self.configuration.assembly_machine_id] = (
+                "one or more approved component BINs are empty"
+            )
             return
         with self.database.read_connection() as connection:
             rows = connection.execute(
@@ -1611,8 +2000,14 @@ class ProductionEngine:
         with self.database.read_connection() as connection:
             rows = connection.execute(
                 """
-                SELECT order_id FROM production_orders
-                WHERE status IN (?, ?, ?, ?, ?)
+                SELECT orders.order_id
+                FROM production_orders AS orders
+                JOIN machine_runtime_jobs AS jobs ON jobs.order_id = orders.order_id
+                WHERE orders.status IN (?, ?, ?, ?, ?)
+                    AND jobs.job_type = 'COMPONENT'
+                    AND jobs.status = 'COMPLETED'
+                GROUP BY orders.order_id
+                HAVING COUNT(DISTINCT jobs.component_type) = ?
                 """,
                 (
                     ProductionOrderStatus.QUEUED.value,
@@ -1620,30 +2015,45 @@ class ProductionEngine:
                     ProductionOrderStatus.WAITING_COMPONENTS.value,
                     ProductionOrderStatus.WAITING_QC.value,
                     ProductionOrderStatus.WAITING_REWORK.value,
+                    len(ComponentType),
                 ),
             ).fetchall()
         for row in rows:
-            order_id = row["order_id"]
-            with self.database.read_connection() as connection:
-                completed = {
-                    item["component_type"]
-                    for item in connection.execute(
-                        """
-                        SELECT component_type FROM machine_runtime_jobs
-                        WHERE order_id = ? AND job_type = 'COMPONENT'
-                            AND status = 'COMPLETED'
-                        """,
-                        (order_id,),
-                    ).fetchall()
-                }
-            if completed == {component.value for component in ComponentType}:
-                self._set_order_status(
-                    order_id, ProductionOrderStatus.COMPONENTS_READY
-                )
+            self._set_order_status(
+                row["order_id"], ProductionOrderStatus.COMPONENTS_READY
+            )
 
-    def _queue_replacement_component(self, failed_job: RuntimeJob) -> None:
+    def _queue_replacement_component(
+        self,
+        failed_job: RuntimeJob,
+        *,
+        decision_source: Optional[str] = None,
+        decision_reason: str = "",
+    ) -> bool:
         if failed_job.component_type is None:
             raise ValueError("scrapped runtime job has no component type")
+        previous_attempts = sum(
+            1
+            for runtime in self._runtimes.values()
+            for candidate in runtime.jobs
+            if candidate.order_id == failed_job.order_id
+            and candidate.kind is JobKind.COMPONENT
+            and candidate.component_type is failed_job.component_type
+        )
+        replacements_already_created = max(previous_attempts - 1, 0)
+        if replacements_already_created >= self.max_component_replacements:
+            self._record_event(
+                "production.component_replacement_limit_reached",
+                {
+                    "order_id": failed_job.order_id,
+                    "component_type": failed_job.component_type.value,
+                    "scrapped_batch_id": failed_job.subject_id,
+                    "replacement_limit": self.max_component_replacements,
+                    "decision_source": decision_source or "system",
+                    "decision_reason": decision_reason,
+                },
+            )
+            return False
         now = self._now()
         route = next(
             route
@@ -1675,10 +2085,34 @@ class ProductionEngine:
                         "component_type": route.component.value,
                         "scrapped_batch_id": failed_job.subject_id,
                         "replacement_job_id": replacement.job_id,
+                        "decision_source": decision_source or "system",
+                        "decision_reason": decision_reason,
                     },
                 ),
             )
         self._runtimes[route.machine_id].enqueue(replacement)
+        return True
+
+    def _mark_order_scrapped_if_replacement_exhausted(self, order_id: str) -> None:
+        order = self.get_order(order_id)
+        if order is None or order.status not in {
+            ProductionOrderStatus.COMPONENTS_IN_PROGRESS,
+            ProductionOrderStatus.WAITING_COMPONENTS,
+        }:
+            return
+        terminal_jobs = {
+            RuntimeJobStatus.COMPLETED,
+            RuntimeJobStatus.INTERRUPTED,
+            RuntimeJobStatus.SCRAPPED,
+        }
+        order_jobs = [
+            job
+            for runtime in self._runtimes.values()
+            for job in runtime.jobs
+            if job.order_id == order_id
+        ]
+        if order_jobs and all(job.status in terminal_jobs for job in order_jobs):
+            self._set_order_status(order_id, ProductionOrderStatus.SCRAPPED)
 
     def _create_downstream_job(
         self, order_id: str, kind: JobKind, machine_id: str, subject_id: str
@@ -1982,6 +2416,29 @@ class ProductionEngine:
     def _has_running_jobs(self) -> bool:
         return any(runtime.running_jobs for runtime in self._runtimes.values())
 
+    def _has_pending_production_demand(self) -> bool:
+        terminal_statuses = (
+            ProductionOrderStatus.PACKAGED.value,
+            ProductionOrderStatus.SCRAPPED.value,
+        )
+        with self.database.read_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM production_orders
+                WHERE status NOT IN (?, ?)
+                LIMIT 1
+                """,
+                terminal_statuses,
+            ).fetchone()
+        return row is not None
+
+    def _stop_when_no_pending_demand(self) -> None:
+        if (
+            self._status is EngineStatus.RUNNING
+            and not self._has_pending_production_demand()
+        ):
+            self._finish_stop("no pending production demand")
+
     def _running_job_count(self) -> int:
         return sum(len(runtime.running_jobs) for runtime in self._runtimes.values())
 
@@ -2079,11 +2536,8 @@ class ProductionEngine:
         with self.database.transaction() as connection:
             self._persist_jobs_on(connection, tuple(jobs), now)
 
-    def _persist_runtime_and_clock(self) -> None:
+    def _persist_runtime_and_clock(self, jobs: Iterable[RuntimeJob]) -> None:
         now = self._now()
-        jobs = tuple(
-            job for runtime in self._runtimes.values() for job in runtime.jobs
-        )
         with self.database.transaction() as connection:
             self._persist_jobs_on(connection, jobs, now)
             self._persist_engine_state_on(connection, now)
