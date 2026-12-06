@@ -19,7 +19,7 @@ from lampline.storage.database import DEFAULT_DATABASE_PATH
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Create the application and launch the worker-backed operator window."""
+    """Create the application and launch the worker-backd operator window."""
 
     application = QApplication(argv if argv is not None else sys.argv)
     application.setApplicationName("Smart Lamp Production Line HMI")
