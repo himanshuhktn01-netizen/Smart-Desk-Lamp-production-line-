@@ -16,6 +16,7 @@ from CMMS.controllers.maintenance_controller import MaintenanceController
 from CMMS.models import MaintenanceExecutionStatus
 from CMMS.reporting import build_maintenance_report, export_maintenance_report
 from CMMS.services.maintenance_service import MaintenanceService
+from HMI.demo_production import BasicLampDemoProduction
 from lampline.core.engine import (
     EngineStatus,
     MaintenanceInterlockStatus,
@@ -35,6 +36,7 @@ class RuntimeServices:
     maintenance_service: MaintenanceService | None = None
     maintenance_controller: MaintenanceController | None = None
     maintenance_error: str | None = None
+    demo_production: BasicLampDemoProduction | None = None
 
 
 RuntimeFactory = Callable[[], RuntimeServices]
@@ -80,6 +82,7 @@ def create_runtime_services(
         maintenance_service,
         maintenance_controller,
         maintenance_error,
+        BasicLampDemoProduction(engine),
     )
 
 
@@ -210,7 +213,9 @@ class HMIWorker(QObject):
                     raise RuntimeError(
                         "maintenance interlocks must be restored before production starts"
                     )
-                engine.start()
+                if services.demo_production is None:
+                    raise RuntimeError("demo production service is unavailable")
+                services.demo_production.start()
             elif action == "stop":
                 engine.stop()
             elif action == "force_stop":
@@ -526,6 +531,8 @@ class HMIWorker(QObject):
             status = services.engine.status
             if status in (EngineStatus.RUNNING, EngineStatus.STOPPING):
                 services.engine.advance(elapsed)
+            if services.demo_production is not None:
+                services.demo_production.tick()
             if services.maintenance_service is not None:
                 try:
                     services.maintenance_service.ingest_production_fault_events(
@@ -611,6 +618,21 @@ class HMIWorker(QObject):
 
         engine = services.engine
         orders = engine.list_orders()
+        demo_production = (
+            services.demo_production.snapshot()
+            if services.demo_production is not None
+            else {
+                "run_id": None,
+                "order_id": None,
+                "target_quantity": 0,
+                "packaged_quantity": 0,
+                "production_state": (
+                    "READY"
+                    if engine.status is EngineStatus.STOPPED
+                    else engine.status.value
+                ),
+            }
+        )
         with services.database.read_connection() as connection:
             packaged_orders = {
                 row["order_id"]
@@ -901,6 +923,8 @@ class HMIWorker(QObject):
                 }
         return {
             "engine_status": engine.status.value,
+            "production_state": demo_production["production_state"],
+            "demo_production": demo_production,
             "simulation_time": engine.simulation_time_seconds,
             "output_count": engine.actual_output_count(),
             "pacing": {

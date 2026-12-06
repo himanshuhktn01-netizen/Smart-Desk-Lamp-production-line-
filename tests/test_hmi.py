@@ -17,6 +17,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from CMMS.services.maintenance_service import MaintenanceService
+from HMI.demo_production import BasicLampDemoProduction
 from HMI.main_window import PAGE_LABELS, MainWindow
 from HMI.pages.machine_monitor import MachineMonitorPage
 from HMI.pages.maintenance import MaintenancePage
@@ -152,7 +153,12 @@ def make_services(
         observations["database"] = database
         observations["engine"] = engine
         observations["fault_manager"] = manager
-    return RuntimeServices(database, engine, manager)
+    return RuntimeServices(
+        database,
+        engine,
+        manager,
+        demo_production=BasicLampDemoProduction(engine),
+    )
 
 
 def test_window_has_seven_navigable_pages(application: QApplication, tmp_path: Any) -> None:
@@ -227,9 +233,13 @@ def test_default_service_factory_starts_with_engine_owned_fault_manager(
     assert wait_until(application, lambda: window._last_snapshot is not None)
     assert not window.error_banner.isVisible()
     assert window._last_snapshot["faults"] == ()
+    assert window._last_snapshot["engine_status"] == "STOPPED"
+    assert window._last_snapshot["production_state"] == "READY"
+    assert window._last_snapshot["orders"] == []
     machine_by_id = {
         machine["machine_id"]: machine for machine in window._last_snapshot["machines"]
     }
+    assert {machine["state"] for machine in machine_by_id.values()} == {"Idle"}
     assert machine_by_id["M01"]["cycle_time_seconds"] == 40
     assert machine_by_id["M01"]["capacity"] == 1
     assert window._last_snapshot["pacing"]["target_lamps_per_hour"] == 10
@@ -426,6 +436,12 @@ def test_controls_run_in_worker_and_database_closes_on_worker(
 
     window.start_button.click()
     assert wait_until(application, lambda: window._last_snapshot["engine_status"] == "RUNNING")
+    assert len(window._last_snapshot["orders"]) == 25
+    first_run = window._last_snapshot["demo_production"]["run_id"]
+    first_order = window._last_snapshot["demo_production"]["order_id"]
+    assert first_run and first_order
+    assert window._last_snapshot["demo_production"]["packaged_quantity"] == 0
+    assert window._last_snapshot["demo_production"]["target_quantity"] == 25
     window.pause_button.click()
     assert wait_until(application, lambda: window._last_snapshot["engine_status"] == "HELD")
     window.resume_button.click()
@@ -435,6 +451,8 @@ def test_controls_run_in_worker_and_database_closes_on_worker(
 
     window.start_button.click()
     assert wait_until(application, lambda: window._last_snapshot["engine_status"] == "RUNNING")
+    assert len(window._last_snapshot["orders"]) == 25
+    assert window._last_snapshot["demo_production"]["run_id"] == first_run
     monkeypatch.setattr(
         QMessageBox,
         "question",
@@ -447,6 +465,9 @@ def test_controls_run_in_worker_and_database_closes_on_worker(
         application,
         lambda: any(action == "reset" for action, _thread_id in calls),
     )
+    window.start_button.click()
+    assert wait_until(application, lambda: window.error_banner.isVisible())
+    assert "explicit recovery" in window.error_banner.text()
 
     assert len(worker_thread_ids) == 1
     worker_thread_id = worker_thread_ids[0]
@@ -461,8 +482,6 @@ def test_controls_run_in_worker_and_database_closes_on_worker(
         "reset",
     }
 
-    window.start_button.click()
-    assert wait_until(application, lambda: window._last_snapshot["engine_status"] == "RUNNING")
     window.close()
     assert not window.worker_thread.isRunning()
     database = observations["database"]
@@ -470,6 +489,26 @@ def test_controls_run_in_worker_and_database_closes_on_worker(
     assert database.closed_thread == worker_thread_id
     assert [action for action, _thread_id in calls].count("stop") == 1
     assert [action for action, _thread_id in calls].count("force_stop") == 1
+
+    closing_calls: list[tuple[str, int]] = []
+    closing_observations: dict[str, Any] = {}
+    closing_window = MainWindow(
+        lambda: make_services(
+            str(tmp_path / "close-running.db"),
+            calls=closing_calls,
+            observations=closing_observations,
+        )
+    )
+    closing_window.show()
+    assert wait_until(application, lambda: closing_window._last_snapshot is not None)
+    closing_window.start_button.click()
+    assert wait_until(
+        application,
+        lambda: closing_window._last_snapshot["engine_status"] == "RUNNING",
+    )
+    closing_window.close()
+    assert closing_observations["engine"].status.value == "RUNNING"
+    assert [action for action, _thread_id in closing_calls] == ["start"]
 
 
 def test_fault_records_and_admin_gated_actions(

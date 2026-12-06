@@ -256,7 +256,13 @@ class MainWindow(QMainWindow):
         if not isinstance(snapshot, dict):
             return
         self._last_snapshot = snapshot
-        self.engine_status_label.setText(str(snapshot.get("engine_status", "Unknown")))
+        self.engine_status_label.setText(
+            str(
+                snapshot.get(
+                    "production_state", snapshot.get("engine_status", "Unknown")
+                )
+            )
+        )
         for page in self._pages:
             updater = getattr(page, "update_snapshot", None)
             if callable(updater):

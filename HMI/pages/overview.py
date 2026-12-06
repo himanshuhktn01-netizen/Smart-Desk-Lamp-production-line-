@@ -24,6 +24,22 @@ class OverviewPage(DataPage):
 
         output_count = int(snapshot.get("output_count", 0))
         simulation_time = float(snapshot.get("simulation_time", 0.0))
+        demo = snapshot.get("demo_production", {})
+        demo = demo if isinstance(demo, dict) else {}
+        machines = [
+            machine
+            for machine in snapshot.get("machines", [])
+            if isinstance(machine, dict)
+        ]
+        actively_processing = sum(
+            isinstance(machine.get("job"), dict)
+            and machine["job"].get("status") == "RUNNING"
+            for machine in machines
+        )
+        machine_states = " · ".join(
+            f"{machine.get('machine_id')}: {machine.get('state')}"
+            for machine in machines
+        )
         pacing = snapshot.get("pacing", {})
         pacing = pacing if isinstance(pacing, dict) else {}
         simulated_hours = simulation_time / 3600
@@ -31,10 +47,21 @@ class OverviewPage(DataPage):
         self.set_table(
             ("Metric", "Current value"),
             (
-                ("Production state", snapshot.get("engine_status", "Unavailable")),
+                (
+                    "Production state",
+                    snapshot.get(
+                        "production_state", snapshot.get("engine_status", "Unavailable")
+                    ),
+                ),
+                ("Current run ID", demo.get("run_id") or "—"),
+                ("Current production order", demo.get("order_id") or "—"),
+                ("Current target quantity", demo.get("target_quantity", 0)),
+                ("Packaged in current run", demo.get("packaged_quantity", 0)),
                 ("Packaged lamps (database)", output_count),
                 ("Production orders", len(snapshot.get("orders", []))),
-                ("Machines reporting", len(snapshot.get("machines", []))),
+                ("Machines reporting", len(machines)),
+                ("Machines actively processing", actively_processing),
+                ("Machine execution status", machine_states or "Unavailable"),
                 ("Open faults", snapshot.get("active_fault_count", 0)),
                 ("Simulation time (s)", f"{simulation_time:.1f}"),
                 ("Target production rate", f"{pacing.get('target_lamps_per_hour', 0)} lamps/hour"),

@@ -130,6 +130,31 @@ additional page in the existing application; it does not replace Overview,
 Production Line, Machine Monitoring, Quality Control, Inventory, or Production
 History.
 
+### Demo production lifecycle
+
+Opening the HMI does not start production or create demo demand. The line is
+ready until the operator explicitly selects **Start**. Start creates a new
+25-lamp Basic demo run with a unique run ID and production order, then submits
+the demand to the existing `ProductionEngine`. The engine creates and schedules
+the component and downstream jobs; M01–M07 status and progress shown in the HMI
+come from engine execution.
+
+The demo worker submits passing component-inspection and final-test results
+through the engine's existing quality APIs so the simulated run can continue.
+These are deterministic demo inputs, not results from physical inspection or
+test equipment. Completion is reported only after the target is packaged and
+the required production jobs, approved component BINs, quality records, tests,
+and assembly genealogy are verified. The engine then stops scheduling work and
+the HMI reports **COMPLETED**.
+
+Starting after completion creates a fresh run and order without reopening the
+previous completed orders or resetting cumulative production history. Starting
+after a graceful stop resumes an unfinished demo run. An unresolved force-stop
+interruption blocks Start until the existing recovery process resolves it.
+Overview distinguishes the current run's packaged quantity from cumulative
+database output and shows the run ID, order ID, target, production state, and
+machine execution status.
+
 ## Project structure
 
 The following is the source and documentation layout. Runtime SQLite files in
@@ -141,6 +166,7 @@ The following is the source and documentation layout. Runtime SQLite files in
 │   ├── mes/
 │   ├── pages/
 │   ├── widgets/
+│   ├── demo_production.py
 │   ├── fault_dashboard.py
 │   ├── main_window.py
 │   ├── styles.py
